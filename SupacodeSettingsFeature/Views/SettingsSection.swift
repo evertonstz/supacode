@@ -9,6 +9,7 @@ public enum SettingsSection: Hashable {
   case shortcuts
   case updates
   case forges
+  case mobile
   case scripts
   case repository(String)
   case repositoryScripts(String)

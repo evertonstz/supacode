@@ -1742,6 +1742,16 @@ final class WorktreeTerminalManager {
     layoutState(for: worktreeID)?.layout.allContentIDs.map(\.rawValue) ?? []
   }
 
+  /// The worktree that currently hosts this surface, with its live view.
+  func surfaceView(id surfaceID: UUID) -> (worktreeID: Worktree.ID, view: GhosttySurfaceView)? {
+    for (worktreeID, state) in states {
+      if let view = state.surfaceView(id: surfaceID) {
+        return (worktreeID, view)
+      }
+    }
+    return nil
+  }
+
   func isBlockingScriptRunning(kind: BlockingScriptKind, for worktreeID: Worktree.ID) -> Bool {
     hosts[worktreeID]?.isBlockingScriptRunning(kind: kind) == true
   }

@@ -150,6 +150,9 @@ private struct SettingsSidebarView: View {
       Label("Git Forges", systemImage: "externaldrive.badge.timemachine")
         .appFont(.body)
         .tag(SettingsSection.forges)
+      Label("Mobile", systemImage: "iphone")
+        .appFont(.body)
+        .tag(SettingsSection.mobile)
       Label("Shortcuts", systemImage: "keyboard")
         .appFont(.body)
         .tag(SettingsSection.shortcuts)
@@ -222,6 +225,8 @@ private struct SettingsDetailView: View {
       UpdatesSettingsView(settingsStore: settingsStore, updatesStore: updatesStore)
     case .forges:
       ForgesSettingsView(store: settingsStore)
+    case .mobile:
+      MobileSettingsView()
     case .scripts:
       GlobalScriptsSettingsView(store: settingsStore)
         .navigationTitle("Global Scripts")

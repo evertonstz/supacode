@@ -80,6 +80,15 @@ final class SupacodeAppDelegate: NSObject, NSApplicationDelegate {
     }
     // Apply the saved Dock/menu-bar visibility before the first window shows.
     NSApplication.shared.applyActivationPolicy(for: appStore.state.settings.appVisibility)
+    if let terminalManager {
+      MobileServerService.shared.configure { server in
+        RemoteServerDelegateBootstrap.make(
+          server: server,
+          store: appStore,
+          terminalManager: terminalManager
+        )
+      }
+    }
     appStore.send(.appLaunched)
   }
 
