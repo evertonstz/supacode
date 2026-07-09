@@ -44,6 +44,9 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
       if case .mac = owner {
         RemoteTerminalStreamer.shared.detach(paneID: paneID)
       }
+      // Nudge the Mac-side NSView to reflow to its own bounds now that
+      // ownership changed (the resize guard no-ops while remote-owned).
+      RemoteSurfaceLocator.surfaceView(for: paneID)?.remoteOwnershipDidChange()
       self?.broadcastOwnership(paneID: paneID, owner: owner)
     }
     // A freshly cached logo changes the project snapshot's `logo` token;

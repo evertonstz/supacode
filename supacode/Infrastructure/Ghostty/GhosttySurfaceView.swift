@@ -233,7 +233,14 @@ final class GhosttySurfaceView: NSView, Identifiable {
     return String(content[swiftRange])
   }
 
-  override var acceptsFirstResponder: Bool { true }
+  // A remote client (paired Muxy device) has taken over this pane: the phone
+  // drives the PTY size and input, so the Mac must not fight it. Reading
+  // `PaneOwnershipStore.shared` keeps this in sync with the ownership store.
+  private var isRemotelyOwned: Bool {
+    PaneOwnershipStore.shared.remoteOwner(for: id) != nil
+  }
+
+  override var acceptsFirstResponder: Bool { !isRemotelyOwned }
 
   init(
     id: UUID,
@@ -675,6 +682,8 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func becomeFirstResponder() -> Bool {
+    // While a remote client owns this pane the Mac must not take focus.
+    if isRemotelyOwned { return false }
     let result = super.becomeFirstResponder()
     if result {
       focusDidChange(true)
@@ -725,6 +734,8 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func keyDown(with event: NSEvent) {
+    // Remote-owned: the phone drives input; swallow Mac keystrokes.
+    if isRemotelyOwned { return }
     healOcclusionFromUserInput(requiresVisibleWindow: false)
     guard let surface else {
       interpretKeyEvents([event])
@@ -775,11 +786,13 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func keyUp(with event: NSEvent) {
+    if isRemotelyOwned { return }
     if suppressKeyboardLayoutChangeKeyUp(event) { return }
     sendKey(action: GHOSTTY_ACTION_RELEASE, event: event)
   }
 
   override func flagsChanged(with event: NSEvent) {
+    if isRemotelyOwned { return }
     let mod: UInt32
     switch event.keyCode {
     case 0x39: mod = GHOSTTY_MODS_CAPS.rawValue
@@ -835,12 +848,15 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func mouseDown(with event: NSEvent) {
+    // Remote-owned: the phone drives input; ignore Mac mouse events.
+    if isRemotelyOwned { return }
     healOcclusionFromUserInput(requiresVisibleWindow: true)
     leftMousePressed = true
     sendMouseButton(event, state: GHOSTTY_MOUSE_PRESS, button: GHOSTTY_MOUSE_LEFT)
   }
 
   override func mouseUp(with event: NSEvent) {
+    if isRemotelyOwned { return }
     let didSendPress = leftMousePressed
     leftMousePressed = false
     prevPressureStage = 0
@@ -854,6 +870,7 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func rightMouseDown(with event: NSEvent) {
+    if isRemotelyOwned { return }
     guard let surface else {
       super.rightMouseDown(with: event)
       return
@@ -866,6 +883,7 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func rightMouseUp(with event: NSEvent) {
+    if isRemotelyOwned { return }
     guard let surface else {
       super.rightMouseUp(with: event)
       return
@@ -878,10 +896,12 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func otherMouseDown(with event: NSEvent) {
+    if isRemotelyOwned { return }
     sendMouseButton(event, state: GHOSTTY_MOUSE_PRESS, button: Self.ghosttyMouseButton(from: event.buttonNumber))
   }
 
   override func otherMouseUp(with event: NSEvent) {
+    if isRemotelyOwned { return }
     sendMouseButton(event, state: GHOSTTY_MOUSE_RELEASE, button: Self.ghosttyMouseButton(from: event.buttonNumber))
   }
 
@@ -903,18 +923,22 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   override func mouseDragged(with event: NSEvent) {
+    if isRemotelyOwned { return }
     sendMousePosition(event)
   }
 
   override func rightMouseDragged(with event: NSEvent) {
+    if isRemotelyOwned { return }
     sendMousePosition(event)
   }
 
   override func otherMouseDragged(with event: NSEvent) {
+    if isRemotelyOwned { return }
     sendMousePosition(event)
   }
 
   override func scrollWheel(with event: NSEvent) {
+    if isRemotelyOwned { return }
     healOcclusionFromUserInput(requiresVisibleWindow: true)
     guard let surface else { return }
     var scrollX = event.scrollingDeltaX
@@ -1004,6 +1028,11 @@ final class GhosttySurfaceView: NSView, Identifiable {
 
   func updateSurfaceSize(contentSize: CGSize? = nil) {
     guard let surface else { return }
+    // Remote-owned: the phone sets the PTY size via `terminalResize`; the Mac
+    // must not fight it during its own layout pass. Both `ghostty_surface_set_size`
+    // calls below live in this method, so this single guard covers every path
+    // that reaches them (direct layout and the scroll-view synchronize path).
+    if isRemotelyOwned { return }
     // Off-window backing conversion is 1x; re-measuring a detached view would
     // halve the applied size and poison the hibernation freeze.
     guard window != nil || !hasBeenInWindow else { return }
@@ -1045,6 +1074,21 @@ final class GhosttySurfaceView: NSView, Identifiable {
       let rows = max(1, Int(backingSize.height.rounded(.down))) / cellHeight
       guard columns >= 5, rows >= 2 else { return .rejectDegenerate }
       return .apply
+    }
+  }
+
+  /// Called when a pane's remote ownership changes (a client takes over or
+  /// releases). After release we must reflow the surface back to the Mac's
+  /// bounds: the resize guard above no-ops while remote-owned, so the PTY is
+  /// stuck at the phone's dimensions until we force a fresh resize here. Also
+  /// re-syncs focus so a released pane stops reporting itself focused.
+  func remoteOwnershipDidChange() {
+    // Defeat the `lastBackingSize` short-circuit so the next resize actually runs.
+    lastBackingSize = .zero
+    notifySizeChanged()
+    needsLayout = true
+    if !isRemotelyOwned, window?.firstResponder !== self {
+      focusDidChange(false)
     }
   }
 
