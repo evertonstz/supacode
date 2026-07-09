@@ -1,0 +1,414 @@
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -391,6 +391,47 @@
+   const char* text;
+   uintptr_t text_len;
+ } ghostty_text_s;
++
++typedef enum {
++  GHOSTTY_CELL_FLAG_NONE      = 0,
++  GHOSTTY_CELL_FLAG_BOLD      = 1 << 0,
++  GHOSTTY_CELL_FLAG_ITALIC    = 1 << 1,
++  GHOSTTY_CELL_FLAG_FAINT     = 1 << 2,
++  GHOSTTY_CELL_FLAG_BLINK     = 1 << 3,
++  GHOSTTY_CELL_FLAG_INVERSE   = 1 << 4,
++  GHOSTTY_CELL_FLAG_INVISIBLE = 1 << 5,
++  GHOSTTY_CELL_FLAG_STRIKE    = 1 << 6,
++  GHOSTTY_CELL_FLAG_UNDERLINE = 1 << 7,
++  GHOSTTY_CELL_FLAG_OVERLINE  = 1 << 8,
++  GHOSTTY_CELL_FLAG_WIDE      = 1 << 9,
++  GHOSTTY_CELL_FLAG_SPACER    = 1 << 10,
++} ghostty_cell_flags_e;
++
++typedef struct {
++  uint32_t codepoint;
++  uint32_t fg_rgb;
++  uint32_t bg_rgb;
++  uint16_t flags;
++  uint16_t _reserved;
++} ghostty_cell_s;
++
++typedef struct {
++  ghostty_cell_s* cells;
++  uintptr_t cells_len;
++  uint32_t cols;
++  uint32_t rows;
++  uint32_t cursor_x;
++  uint32_t cursor_y;
++  uint32_t default_fg;
++  uint32_t default_bg;
++  bool cursor_visible;
++  bool alt_screen;
++  bool cursor_keys;
++  bool bracketed_paste;
++  bool focus_event;
++  uint16_t mouse_event;
++  uint16_t mouse_format;
++} ghostty_cells_s;
+ 
+ typedef enum {
+   GHOSTTY_POINT_ACTIVE,
+@@ -1103,6 +1144,12 @@
+ void ghostty_surface_set_content_scale(ghostty_surface_t, double, double);
+ void ghostty_surface_set_focus(ghostty_surface_t, bool);
+ void ghostty_surface_set_occlusion(ghostty_surface_t, bool);
++typedef void (*ghostty_surface_data_cb)(void* userdata,
++                                        const uint8_t* bytes,
++                                        uintptr_t len);
++void ghostty_surface_set_data_callback(ghostty_surface_t,
++                                       ghostty_surface_data_cb,
++                                       void* userdata);
+ void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t);
+ ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
+ void ghostty_surface_set_color_scheme(ghostty_surface_t,
+@@ -1114,6 +1161,7 @@
+                                     ghostty_input_key_s,
+                                     ghostty_binding_flags_e*);
+ void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
++void ghostty_surface_send_input_raw(ghostty_surface_t, const uint8_t*, uintptr_t);
+ void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
+ bool ghostty_surface_mouse_captured(ghostty_surface_t);
+ bool ghostty_surface_mouse_button(ghostty_surface_t,
+@@ -1149,6 +1197,8 @@
+                                ghostty_selection_s,
+                                ghostty_text_s*);
+ void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
++bool ghostty_surface_read_cells(ghostty_surface_t, ghostty_cells_s*);
++void ghostty_surface_free_cells(ghostty_surface_t, ghostty_cells_s*);
+ 
+ #ifdef __APPLE__
+ void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -63,6 +63,16 @@
+ /// The windowing system surface and app.
+ rt_app: *apprt.runtime.App,
+ rt_surface: *apprt.runtime.Surface,
++
++/// Optional callback that is invoked with every chunk of raw bytes received
++/// from the PTY before Ghostty's terminal emulator parses them. This is set
++/// via the embedded apprt C API (`ghostty_surface_set_data_callback`) and is
++/// used by embedders to tee the PTY stream (e.g. for mirroring to a remote
++/// terminal client). It is invoked on the termio (IO) thread; the callee is
++/// responsible for any thread hopping it needs to do, and must not call back
++/// into libghostty from within the callback.
++pty_data_cb: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void = null,
++pty_data_cb_userdata: ?*anyopaque = null,
+ 
+ /// The font structures
+ font_grid_key: font.SharedGridSet.Key,
+@@ -3252,6 +3262,20 @@
+     defer crash.sentry.thread_state = null;
+ 
+     try self.completeClipboardPaste(text, true);
++}
++
++/// Writes raw bytes directly to the PTY, bypassing keyboard input
++/// processing, bracketed-paste wrapping, and newline filtering. This
++/// is intended for embedders that already have fully-encoded terminal
++/// input (e.g. remote terminal clients forwarding keystrokes, arrow
++/// keys, control codes, and mouse-report escape sequences) and need
++/// those bytes delivered verbatim to the child process.
++pub fn sendInputRaw(self: *Surface, bytes: []const u8) !void {
++    crash.sentry.thread_state = self.crashThreadState();
++    defer crash.sentry.thread_state = null;
++
++    if (bytes.len == 0) return;
++    self.queueIo(try termio.Message.writeReq(self.alloc, bytes), .unlocked);
+ }
+ 
+ /// Callback for when the surface is fully visible or not, regardless
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -1719,6 +1719,232 @@
+         ptr.deinit();
+     }
+ 
++    // ghostty_cell_s
++    const CellOut = extern struct {
++        codepoint: u32,
++        fg_rgb: u32,
++        bg_rgb: u32,
++        flags: u16,
++        _reserved: u16,
++    };
++
++    // ghostty_cells_s
++    const Cells = extern struct {
++        cells: ?[*]CellOut,
++        cells_len: usize,
++        cols: u32,
++        rows: u32,
++        cursor_x: u32,
++        cursor_y: u32,
++        default_fg: u32,
++        default_bg: u32,
++        cursor_visible: bool,
++        alt_screen: bool,
++        cursor_keys: bool,
++        bracketed_paste: bool,
++        focus_event: bool,
++        mouse_event: u16,
++        mouse_format: u16,
++    };
++
++    const CellFlag = struct {
++        const bold: u16 = 1 << 0;
++        const italic: u16 = 1 << 1;
++        const faint: u16 = 1 << 2;
++        const blink: u16 = 1 << 3;
++        const inverse: u16 = 1 << 4;
++        const invisible: u16 = 1 << 5;
++        const strike: u16 = 1 << 6;
++        const underline: u16 = 1 << 7;
++        const overline: u16 = 1 << 8;
++        const wide: u16 = 1 << 9;
++        const spacer: u16 = 1 << 10;
++    };
++
++    /// Read the current viewport as a grid of cells with resolved colors
++    /// and attribute flags. Allocates `out.cells`; caller must free with
++    /// `ghostty_surface_free_cells`.
++    export fn ghostty_surface_read_cells(
++        surface: *Surface,
++        out: *Cells,
++    ) bool {
++        const core_surface = &surface.core_surface;
++        core_surface.renderer_state.mutex.lock();
++        defer core_surface.renderer_state.mutex.unlock();
++
++        const t = core_surface.renderer_state.terminal;
++        const screen = t.screens.active;
++        const cols: u32 = @intCast(screen.pages.cols);
++        const rows: u32 = @intCast(screen.pages.rows);
++        const total: usize = @as(usize, cols) * @as(usize, rows);
++
++        const default_fg = t.colors.foreground.get() orelse
++            terminal.color.RGB{ .r = 0xff, .g = 0xff, .b = 0xff };
++        const default_bg = t.colors.background.get() orelse
++            terminal.color.RGB{ .r = 0, .g = 0, .b = 0 };
++
++        var fg_eff = default_fg;
++        var bg_eff = default_bg;
++        if (t.modes.get(.reverse_colors)) {
++            fg_eff = default_bg;
++            bg_eff = default_fg;
++        }
++
++        const palette = &t.colors.palette.current;
++
++        const out_cells = global.alloc.alloc(CellOut, total) catch {
++            out.* = .{
++                .cells = null,
++                .cells_len = 0,
++                .cols = cols,
++                .rows = rows,
++                .cursor_x = 0,
++                .cursor_y = 0,
++                .default_fg = rgbPack(fg_eff),
++                .default_bg = rgbPack(bg_eff),
++                .cursor_visible = false,
++                .alt_screen = false,
++                .cursor_keys = false,
++                .bracketed_paste = false,
++                .focus_event = false,
++                .mouse_event = 0,
++                .mouse_format = 0,
++            };
++            return false;
++        };
++        @memset(out_cells, .{
++            .codepoint = 0,
++            .fg_rgb = rgbPack(fg_eff),
++            .bg_rgb = rgbPack(bg_eff),
++            .flags = 0,
++            ._reserved = 0,
++        });
++
++        var row_it = screen.pages.rowIterator(
++            .right_down,
++            .{ .viewport = .{} },
++            null,
++        );
++        var y: usize = 0;
++        while (row_it.next()) |row_pin| : (y += 1) {
++            if (y >= rows) break;
++            const p = &row_pin.node.data;
++            const rac = row_pin.rowAndCell();
++            const row_cells = p.getCells(rac.row);
++            const len = @min(row_cells.len, cols);
++            var x: usize = 0;
++            while (x < len) : (x += 1) {
++                const page_cell = &row_cells[x];
++                const style: terminal.Style = if (page_cell.style_id > 0)
++                    p.styles.get(p.memory, page_cell.style_id).*
++                else
++                    .{};
++
++                const style_bg = style.bg(page_cell, palette);
++                const style_fg = style.fg(.{
++                    .default = fg_eff,
++                    .palette = palette,
++                });
++
++                var final_fg = style_fg;
++                var final_bg = style_bg orelse bg_eff;
++                if (style.flags.inverse) {
++                    const tmp = final_fg;
++                    final_fg = final_bg;
++                    final_bg = tmp;
++                }
++
++                var flags: u16 = 0;
++                if (style.flags.bold) flags |= CellFlag.bold;
++                if (style.flags.italic) flags |= CellFlag.italic;
++                if (style.flags.faint) flags |= CellFlag.faint;
++                if (style.flags.blink) flags |= CellFlag.blink;
++                if (style.flags.inverse) flags |= CellFlag.inverse;
++                if (style.flags.invisible) flags |= CellFlag.invisible;
++                if (style.flags.strikethrough) flags |= CellFlag.strike;
++                if (style.flags.overline) flags |= CellFlag.overline;
++                if (style.flags.underline != .none) flags |= CellFlag.underline;
++                switch (page_cell.wide) {
++                    .wide => flags |= CellFlag.wide,
++                    .spacer_tail, .spacer_head => flags |= CellFlag.spacer,
++                    .narrow => {},
++                }
++
++                out_cells[y * cols + x] = .{
++                    .codepoint = page_cell.codepoint(),
++                    .fg_rgb = rgbPack(final_fg),
++                    .bg_rgb = rgbPack(final_bg),
++                    .flags = flags,
++                    ._reserved = 0,
++                };
++            }
++        }
++
++        const cursor_visible = t.modes.get(.cursor_visible);
++        const cursor_x: u32 = @intCast(screen.cursor.x);
++        const cursor_y: u32 = @intCast(screen.cursor.y);
++
++        const alt_screen = t.modes.get(.alt_screen) or
++            t.modes.get(.alt_screen_legacy) or
++            t.modes.get(.alt_screen_save_cursor_clear_enter);
++        const cursor_keys = t.modes.get(.cursor_keys);
++        const bracketed_paste = t.modes.get(.bracketed_paste);
++        const focus_event = t.modes.get(.focus_event);
++
++        var mouse_event: u16 = 0;
++        if (t.modes.get(.mouse_event_any)) {
++            mouse_event = 1003;
++        } else if (t.modes.get(.mouse_event_button)) {
++            mouse_event = 1002;
++        } else if (t.modes.get(.mouse_event_normal)) {
++            mouse_event = 1000;
++        } else if (t.modes.get(.mouse_event_x10)) {
++            mouse_event = 9;
++        }
++
++        var mouse_format: u16 = 0;
++        if (t.modes.get(.mouse_format_sgr_pixels)) {
++            mouse_format = 1016;
++        } else if (t.modes.get(.mouse_format_sgr)) {
++            mouse_format = 1006;
++        } else if (t.modes.get(.mouse_format_urxvt)) {
++            mouse_format = 1015;
++        } else if (t.modes.get(.mouse_format_utf8)) {
++            mouse_format = 1005;
++        }
++
++        out.* = .{
++            .cells = out_cells.ptr,
++            .cells_len = total,
++            .cols = cols,
++            .rows = rows,
++            .cursor_x = cursor_x,
++            .cursor_y = cursor_y,
++            .default_fg = rgbPack(fg_eff),
++            .default_bg = rgbPack(bg_eff),
++            .cursor_visible = cursor_visible,
++            .alt_screen = alt_screen,
++            .cursor_keys = cursor_keys,
++            .bracketed_paste = bracketed_paste,
++            .focus_event = focus_event,
++            .mouse_event = mouse_event,
++            .mouse_format = mouse_format,
++        };
++        return true;
++    }
++
++    export fn ghostty_surface_free_cells(_: *Surface, ptr: *Cells) void {
++        if (ptr.cells) |p| {
++            global.alloc.free(p[0..ptr.cells_len]);
++            ptr.cells = null;
++            ptr.cells_len = 0;
++        }
++    }
++
++    inline fn rgbPack(c: terminal.color.RGB) u32 {
++        return (@as(u32, c.r) << 16) | (@as(u32, c.g) << 8) | @as(u32, c.b);
++    }
++
+     /// Tell the surface that it needs to schedule a render
+     export fn ghostty_surface_refresh(surface: *Surface) void {
+         surface.refresh();
+@@ -1777,6 +2003,21 @@
+         surface.occlusionCallback(visible);
+     }
+ 
++    /// Register a callback that receives every chunk of raw bytes read
++    /// from the PTY before Ghostty's terminal emulator parses them. Pass
++    /// `null` for `cb` to clear. The callback is invoked on the termio
++    /// thread; the callee is responsible for any thread hopping it needs.
++    /// The callee must not call back into libghostty from within the
++    /// callback.
++    export fn ghostty_surface_set_data_callback(
++        surface: *Surface,
++        cb: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
++        userdata: ?*anyopaque,
++    ) void {
++        surface.core_surface.pty_data_cb = cb;
++        surface.core_surface.pty_data_cb_userdata = userdata;
++    }
++
+     /// Filter the mods if necessary. This handles settings such as
+     /// `macos-option-as-alt`. The filtered mods should be used for
+     /// key translation but should NOT be sent back via the `_key`
+@@ -1844,6 +2085,20 @@
+         surface.textCallback(ptr[0..len]);
+     }
+ 
++    /// Writes raw bytes directly to the surface's PTY, bypassing the
++    /// keyboard/paste pipeline. Intended for embedders that have already
++    /// encoded terminal input (keystrokes, escape sequences, mouse
++    /// reports) and need to deliver it verbatim to the child process.
++    export fn ghostty_surface_send_input_raw(
++        surface: *Surface,
++        ptr: [*]const u8,
++        len: usize,
++    ) void {
++        surface.core_surface.sendInputRaw(ptr[0..len]) catch |err| {
++            std.log.err("error sending raw input to surface err={}", .{err});
++        };
++    }
++
+     /// Set the preedit text for the surface. This is used for IME
+     /// composition. If the length is 0, then the preedit text is cleared.
+     export fn ghostty_surface_preedit(
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -658,6 +658,13 @@
+ /// call with pty data but it is also called by the read thread when using
+ /// an exec subprocess.
+ pub fn processOutput(self: *Termio, buf: []const u8) void {
++    // Tee the raw PTY bytes to any registered embedder callback before
++    // parsing. This is used by the embedded apprt C API to mirror the
++    // byte stream to external consumers (e.g. remote terminal clients).
++    if (self.surface_mailbox.surface.pty_data_cb) |cb| {
++        cb(self.surface_mailbox.surface.pty_data_cb_userdata, buf.ptr, buf.len);
++    }
++
+     // We are modifying terminal state from here on out and we need
+     // the lock to grab our read data.
+     self.renderer_state.mutex.lock();
