@@ -1,0 +1,370 @@
+// Supacode-specific glue for the Muxy-protocol remote server (not ported from
+// Muxy; the auth / pane / event structure mirrors Muxy's RemoteServerDelegate,
+// MIT License, Copyright (c) 2026 Muxy).
+//
+// Maps the Muxy remote protocol onto Supacode's domain:
+//   muxy "project"  -> Supacode `Repository`
+//   muxy "worktree" -> Supacode `Worktree`
+//   muxy "tab"      -> one live terminal surface (surface UUID doubles as the
+//                      wire tab id AND paneID; Supacode's `TerminalTabID` never
+//                      goes on the wire)
+//   muxy "tabArea"  -> a single synthetic area per worktree
+// Repository / worktree wire UUIDs are derived from their path-based string
+// ids via `RemoteWireID`; reverse resolution re-derives over live state.
+
+import ComposableArchitecture
+import Foundation
+import IdentifiedCollections
+import SupacodeSettingsShared
+
+@MainActor
+final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
+  static let logger = SupaLogger("RemoteServerDelegate")
+  static let defaultLocalWorkspaceName = "Local"
+
+  let store: StoreOf<AppFeature>
+  let terminalManager: WorktreeTerminalManager
+  let vcs = RemoteVCSService()
+  let logoCache = RemoteProjectLogoCache()
+  weak var server: MuxyRemoteServer?
+
+  var workspaceBroadcastTask: Task<Void, Never>?
+  var projectsBroadcastTask: Task<Void, Never>?
+  var notificationPollTask: Task<Void, Never>?
+  /// Notification ids already forwarded (or present at startup); only ids
+  /// outside this set broadcast `notificationReceived`.
+  var seenNotificationIDs: Set<UUID> = []
+
+  init(store: StoreOf<AppFeature>, terminalManager: WorktreeTerminalManager) {
+    self.store = store
+    self.terminalManager = terminalManager
+    PaneOwnershipStore.shared.onOwnershipChanged = { [weak self] paneID, owner in
+      // Released back to the Mac (explicit release or client disconnect):
+      // stop streaming PTY bytes for the pane.
+      if case .mac = owner {
+        RemoteTerminalStreamer.shared.detach(paneID: paneID)
+      }
+      self?.broadcastOwnership(paneID: paneID, owner: owner)
+    }
+    // A freshly cached logo changes the project snapshot's `logo` token;
+    // rebroadcast so clients re-fetch via `getProjectLogo`.
+    logoCache.onLogoCached = { [weak self] _ in
+      self?.scheduleProjectsBroadcast()
+    }
+    logoCache.refresh(repositories: store.repositories.repositories)
+    seedSeenNotificationIDs()
+    observeWorkspaceState()
+    observeProjectsState()
+    startNotificationPolling()
+  }
+
+  isolated deinit {
+    workspaceBroadcastTask?.cancel()
+    projectsBroadcastTask?.cancel()
+    notificationPollTask?.cancel()
+  }
+
+  // MARK: - Wire id mapping.
+
+  var repositories: IdentifiedArrayOf<Repository> {
+    store.repositories.repositories
+  }
+
+  static func wireID(for repositoryID: Repository.ID) -> UUID {
+    RemoteWireID.uuid(for: repositoryID.rawValue)
+  }
+
+  static func wireID(for worktreeID: Worktree.ID) -> UUID {
+    RemoteWireID.uuid(for: worktreeID.rawValue)
+  }
+
+  /// The synthetic single tab-area of a worktree's workspace.
+  static func areaWireID(for worktreeID: Worktree.ID) -> UUID {
+    RemoteWireID.uuid(for: "area:" + worktreeID.rawValue)
+  }
+
+  func repository(for projectID: UUID) -> Repository? {
+    repositories.first { Self.wireID(for: $0.id) == projectID }
+  }
+
+  func worktree(projectID: UUID, worktreeID: UUID) -> Worktree? {
+    repository(for: projectID)?.worktrees.first { Self.wireID(for: $0.id) == worktreeID }
+  }
+
+  /// Mirrors `RepositoriesFeature.State.isMainWorktree`: the primary worktree
+  /// is the one whose working directory IS the repository root.
+  static func isPrimaryWorktree(_ worktree: Worktree) -> Bool {
+    worktree.workingDirectory.standardizedFileURL == worktree.repositoryRootURL.standardizedFileURL
+  }
+
+  /// The worktree a muxy client acts on for this repository: the globally
+  /// selected worktree when it belongs to the repo, else the primary worktree
+  /// when it already has live terminal state, else nil.
+  func activeWorktree(in repository: Repository) -> Worktree? {
+    if let selectedID = store.repositories.selectedWorktreeID,
+      let selected = repository.worktrees[id: selectedID]
+    {
+      return selected
+    }
+    if let primary = repository.worktrees.first(where: Self.isPrimaryWorktree),
+      terminalManager.stateIfExists(for: primary.id) != nil
+    {
+      return primary
+    }
+    return nil
+  }
+
+  // MARK: - Projects / workspaces.
+
+  func projectSnapshots() -> [ProjectDTO] {
+    repositories.enumerated().map { index, repository in
+      Self.projectDTO(repository, sortOrder: index, logoToken: logoToken(for: repository.id))
+    }
+  }
+
+  /// Opaque stable token advertised in `ProjectDTO.logo` once (and only once)
+  /// the avatar is cached; its presence tells the client a logo is fetchable
+  /// via `getProjectLogo`.
+  func logoToken(for repositoryID: Repository.ID) -> String? {
+    guard logoCache.hasLogo(for: repositoryID) else { return nil }
+    return String(Self.wireID(for: repositoryID).uuidString.prefix(8)).lowercased()
+  }
+
+  static func projectDTO(_ repository: Repository, sortOrder: Int, logoToken: String? = nil) -> ProjectDTO {
+    let workspaceID: UUID
+    let workspaceName: String
+    let workspaceKind: WorkspaceKindDTO
+    if let host = repository.host {
+      workspaceID = RemoteWireID.uuid(for: host.authority)
+      workspaceName = host.alias
+      workspaceKind = .ssh
+    } else {
+      workspaceID = WorkspaceInfoDTO.defaultLocalID
+      workspaceName = defaultLocalWorkspaceName
+      workspaceKind = .local
+    }
+    return ProjectDTO(
+      id: wireID(for: repository.id),
+      name: repository.name,
+      path: repository.rootURL.path(percentEncoded: false),
+      sortOrder: sortOrder,
+      // Supacode has no repository creation timestamp; epoch keeps the wire
+      // field stable across launches.
+      createdAt: Date(timeIntervalSince1970: 0),
+      logo: logoToken,
+      worktreesEnabled: repository.isGitRepository,
+      workspaceID: workspaceID,
+      workspaceName: workspaceName,
+      workspaceKind: workspaceKind
+    )
+  }
+
+  func workspaceProjectSnapshots() -> [(workspace: WorkspaceInfoDTO, projects: [ProjectDTO])] {
+    let projects = projectSnapshots()
+    let localProjects = projects.filter { $0.workspaceKind == .local }
+    var snapshots: [(workspace: WorkspaceInfoDTO, projects: [ProjectDTO])] = [
+      (
+        WorkspaceInfoDTO(
+          id: WorkspaceInfoDTO.defaultLocalID,
+          name: Self.defaultLocalWorkspaceName,
+          kind: .local,
+          isDefault: true,
+          projectCount: localProjects.count
+        ),
+        localProjects
+      )
+    ]
+    // One ssh workspace per distinct RemoteHost, in first-seen repo order.
+    var seenHostIDs: Set<UUID> = []
+    for repository in repositories {
+      guard let host = repository.host else { continue }
+      let hostID = RemoteWireID.uuid(for: host.authority)
+      guard seenHostIDs.insert(hostID).inserted else { continue }
+      let hostProjects = projects.filter { $0.workspaceID == hostID }
+      snapshots.append(
+        (
+          WorkspaceInfoDTO(
+            id: hostID,
+            name: host.alias,
+            kind: .ssh,
+            projectCount: hostProjects.count
+          ),
+          hostProjects
+        )
+      )
+    }
+    return snapshots
+  }
+
+  func listProjects() -> [ProjectDTO] {
+    projectSnapshots()
+  }
+
+  func listWorkspaces() -> [WorkspaceInfoDTO] {
+    workspaceProjectSnapshots().map(\.workspace)
+  }
+
+  func listProjectsByWorkspace(workspaceID: UUID) -> [ProjectDTO] {
+    workspaceProjectSnapshots().first { $0.workspace.id == workspaceID }?.projects ?? []
+  }
+
+  func selectProject(_ projectID: UUID) {
+    guard let repository = repository(for: projectID) else { return }
+    if let selectedID = store.repositories.selectedWorktreeID,
+      repository.worktrees[id: selectedID] != nil
+    {
+      return  // Already on this project.
+    }
+    let target =
+      repository.worktrees.first(where: Self.isPrimaryWorktree) ?? repository.worktrees.first
+    guard let target else { return }
+    store.send(.repositories(.selectWorktree(target.id)))
+  }
+
+  // MARK: - Worktrees.
+
+  func worktreeDTO(_ worktree: Worktree) -> WorktreeDTO {
+    let isPrimary = Self.isPrimaryWorktree(worktree)
+    return WorktreeDTO(
+      id: Self.wireID(for: worktree.id),
+      name: worktree.name,
+      path: worktree.workingDirectory.path(percentEncoded: false),
+      // For attached git worktrees Supacode's `name` IS the branch name;
+      // detached / folder worktrees have no branch.
+      branch: (worktree.kind == .git && worktree.isAttached) ? worktree.name : nil,
+      isPrimary: isPrimary,
+      canBeRemoved: !isPrimary,
+      createdAt: worktree.createdAt ?? Date(timeIntervalSince1970: 0)
+    )
+  }
+
+  func listWorktrees(projectID: UUID) -> [WorktreeDTO] {
+    guard let repository = repository(for: projectID) else { return [] }
+    return repository.worktrees.map(worktreeDTO)
+  }
+
+  func selectWorktree(projectID: UUID, worktreeID: UUID) {
+    guard let worktree = worktree(projectID: projectID, worktreeID: worktreeID) else { return }
+    store.send(.repositories(.selectWorktree(worktree.id)))
+  }
+
+  // MARK: - Workspace layout.
+
+  func getWorkspace(projectID: UUID) -> WorkspaceDTO? {
+    guard let repository = repository(for: projectID),
+      let worktree = activeWorktree(in: repository),
+      let state = terminalManager.stateIfExists(for: worktree.id)
+    else { return nil }
+
+    let areaID = Self.areaWireID(for: worktree.id)
+    // Flatten every live surface across the worktree's tabs (tab order, then
+    // split-tree leaf order) into one muxy tab per surface.
+    var tabs: [TabDTO] = []
+    for tab in state.tabManager.tabs {
+      let surfaceIDs = state.surfaceIDs(inTab: tab.id)
+      for (index, surfaceID) in surfaceIDs.enumerated() {
+        let title = index == 0 ? tab.displayTitle : "\(tab.displayTitle) — split \(index + 1)"
+        tabs.append(
+          TabDTO(id: surfaceID, kind: .terminal, title: title, isPinned: false, paneID: surfaceID)
+        )
+      }
+    }
+    let activeTabID = state.tabManager.selectedTabId.flatMap { state.activeSurfaceID(for: $0) }
+    let area = TabAreaDTO(
+      id: areaID,
+      projectPath: worktree.workingDirectory.path(percentEncoded: false),
+      tabs: tabs,
+      activeTabID: activeTabID
+    )
+    return WorkspaceDTO(
+      projectID: projectID,
+      worktreeID: Self.wireID(for: worktree.id),
+      focusedAreaID: areaID,
+      root: .tabArea(area)
+    )
+  }
+
+  // MARK: - Tabs / areas.
+
+  func createTab(projectID: UUID, areaID: UUID?, kind: TabKindDTO) -> TabDTO? {
+    // Supacode has no VCS / webview / browser tabs; only terminal tabs exist.
+    guard kind == .terminal else { return nil }
+    guard let repository = repository(for: projectID),
+      let worktree = activeWorktree(in: repository),
+      let state = terminalManager.stateIfExists(for: worktree.id)
+    else { return nil }
+    // Direct `WorktreeTerminalState.createTab` — the remote path intentionally
+    // skips the setup-script bootstrap that first-open tabs run locally.
+    guard let tabID = state.createTab() else { return nil }
+    guard let surfaceID = state.surfaceIDs(inTab: tabID).first else { return nil }
+    let title = state.tabManager.tabs.first { $0.id == tabID }?.displayTitle ?? worktree.name
+    return TabDTO(id: surfaceID, kind: .terminal, title: title, isPinned: false, paneID: surfaceID)
+  }
+
+  func closeTab(projectID: UUID, areaID: UUID, tabID: UUID) {
+    // Wire tab id == surface UUID: closing the muxy tab closes that surface
+    // (the Supacode tab itself closes when its last surface goes).
+    guard let (worktreeID, _) = terminalManager.surfaceView(id: tabID) else { return }
+    _ = terminalManager.stateIfExists(for: worktreeID)?.closeSurface(id: tabID)
+  }
+
+  func selectTab(projectID: UUID, areaID: UUID, tabID: UUID) {
+    // Approximation: selecting a muxy tab focuses the corresponding surface
+    // (which also selects its owning Supacode tab).
+    guard let (worktreeID, _) = terminalManager.surfaceView(id: tabID) else { return }
+    _ = terminalManager.stateIfExists(for: worktreeID)?.focusSurface(id: tabID)
+  }
+
+  func splitArea(projectID: UUID, areaID: UUID, direction: SplitDirectionDTO, position: SplitPositionDTO) {
+    guard let repository = repository(for: projectID),
+      let worktree = activeWorktree(in: repository),
+      let state = terminalManager.stateIfExists(for: worktree.id),
+      let selectedTabID = state.tabManager.selectedTabId,
+      let focusedSurfaceID = state.activeSurfaceID(for: selectedTabID)
+    else { return }
+    // horizontal -> new pane to the right, vertical -> new pane below.
+    // `position` (first/second) is ignored: Supacode always inserts the new
+    // surface after the target (muxy "second"), which is the natural reading.
+    let ghosttyDirection: GhosttySplitAction.NewDirection = direction == .horizontal ? .right : .down
+    _ = state.performSplitAction(.newSplit(direction: ghosttyDirection), for: focusedSurfaceID)
+  }
+
+  func closeArea(projectID: UUID, areaID: UUID) {
+    // Approximation: Supacode has exactly one synthetic area per worktree and
+    // it cannot be closed; deliberately a no-op.
+  }
+
+  func focusArea(projectID: UUID, areaID: UUID) {
+    // Approximation: focusing the single synthetic area focuses the active
+    // surface of the selected tab.
+    guard let repository = repository(for: projectID),
+      let worktree = activeWorktree(in: repository),
+      let state = terminalManager.stateIfExists(for: worktree.id)
+    else { return }
+    state.focusSelectedTab()
+  }
+
+  // MARK: - Misc.
+
+  func getProjectLogo(projectID: UUID) -> ProjectLogoDTO? {
+    // GitHub owner avatar cached by `RemoteProjectLogoCache`; nil (server
+    // replies 404) until the fetch lands — matching Muxy's on-demand model.
+    guard let repository = repository(for: projectID),
+      let data = logoCache.pngData(for: repository.id)
+    else { return nil }
+    return ProjectLogoDTO(projectID: projectID, pngData: data.base64EncodedString())
+  }
+
+  // The protocol requirement is async; this implementation has nothing to await.
+  // swiftlint:disable async_without_await
+  func extensionRequest(
+    extension extensionID: String,
+    action: String,
+    payload: MuxyJSON,
+    clientID: UUID
+  ) async -> Result<MuxyJSON, MuxyError> {
+    // Supacode has no muxy extension host.
+    .failure(.notFound)
+  }
+  // swiftlint:enable async_without_await
+}
