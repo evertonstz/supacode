@@ -128,7 +128,7 @@ nonisolated enum MobilePairingService {
       var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
       guard inet_ntop(AF_INET, &raw, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
       let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-      let address = String(decoding: bytes, as: UTF8.self)
+      guard let address = String(bytes: bytes, encoding: .utf8) else { continue }
       if isTailscaleAddress(address) { return address }
     }
     return nil
