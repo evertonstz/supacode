@@ -393,10 +393,12 @@ nonisolated struct RemoteVCSService: Sendable {
   }
 
   /// Checks out an existing branch into a new worktree directory via
-  /// `git worktree add <directory> <branch>`. Throws with git's stderr (e.g.
-  /// "already checked out") so the server surfaces it as a 500 message.
+  /// `git worktree add -- <directory> <branch>` — the exact invocation Muxy's
+  /// own `GitWorktreeService` uses; the `--` disambiguates the path from the
+  /// branch. Throws with git's stderr (e.g. "already checked out") so the
+  /// server surfaces it as a 500 message.
   func addWorktreeCheckingOut(repoPath: String, directory: String, branch: String) async throws {
-    try await git(["worktree", "add", directory, branch], repoPath: repoPath)
+    try await git(["worktree", "add", "--", directory, branch], repoPath: repoPath)
   }
 
   // MARK: - Diff.
