@@ -12,9 +12,11 @@
 // Repository / worktree wire UUIDs are derived from their path-based string
 // ids via `RemoteWireID`; reverse resolution re-derives over live state.
 
+import AppKit
 import ComposableArchitecture
 import Foundation
 import IdentifiedCollections
+import OrderedCollections
 import SupacodeSettingsShared
 
 @MainActor
@@ -144,8 +146,34 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
 
   func projectSnapshots() -> [ProjectDTO] {
     repositories.enumerated().map { index, repository in
-      Self.projectDTO(repository, sortOrder: index, logoToken: logoToken(for: repository.id))
+      Self.projectDTO(
+        repository,
+        sortOrder: index,
+        logoToken: logoToken(for: repository.id),
+        iconColor: iconColor(for: repository.id)
+      )
     }
+  }
+
+  /// The user's sidebar color for a repository as an `#RRGGBB` hex string. The
+  /// Muxy mobile app renders `iconColor` as either a hex or a named swatch, so
+  /// we send the exact hex — any color the user picks reproduces faithfully.
+  /// Reads the shared, persisted sidebar state, so a recolor re-fires
+  /// `projectsChanged` via observation.
+  func iconColor(for repositoryID: Repository.ID) -> String? {
+    guard let color = store.repositories.sidebar.sections[repositoryID]?.color else { return nil }
+    return Self.srgbHex(for: color)
+  }
+
+  /// A repository color resolved to an `#RRGGBB` sRGB string.
+  static func srgbHex(for color: RepositoryColor) -> String {
+    let sRGB = color.nsColor.usingColorSpace(.sRGB) ?? .black
+    return String(
+      format: "#%02X%02X%02X",
+      Int((sRGB.redComponent * 255).rounded()),
+      Int((sRGB.greenComponent * 255).rounded()),
+      Int((sRGB.blueComponent * 255).rounded())
+    )
   }
 
   /// Opaque stable token advertised in `ProjectDTO.logo` once (and only once)
@@ -156,7 +184,12 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     return String(Self.wireID(for: repositoryID).uuidString.prefix(8)).lowercased()
   }
 
-  static func projectDTO(_ repository: Repository, sortOrder: Int, logoToken: String? = nil) -> ProjectDTO {
+  static func projectDTO(
+    _ repository: Repository,
+    sortOrder: Int,
+    logoToken: String? = nil,
+    iconColor: String? = nil
+  ) -> ProjectDTO {
     let workspaceID: UUID
     let workspaceName: String
     let workspaceKind: WorkspaceKindDTO
@@ -178,6 +211,7 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
       // field stable across launches.
       createdAt: Date(timeIntervalSince1970: 0),
       logo: logoToken,
+      iconColor: iconColor,
       worktreesEnabled: repository.isGitRepository,
       workspaceID: workspaceID,
       workspaceName: workspaceName,
