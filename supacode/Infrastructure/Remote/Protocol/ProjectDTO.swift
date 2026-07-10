@@ -42,8 +42,8 @@ public nonisolated struct ProjectDTO: Identifiable, Codable, Hashable, Sendable 
   public var iconColor: String?
   public var preferredWorktreeParentPath: String?
   public var worktreesEnabled: Bool
-  public var workspaceID: UUID?
-  public var workspaceName: String?
+  public var workspaceID: UUID
+  public var workspaceName: String
   public var workspaceKind: WorkspaceKindDTO
 
   public init(
@@ -57,8 +57,8 @@ public nonisolated struct ProjectDTO: Identifiable, Codable, Hashable, Sendable 
     iconColor: String? = nil,
     preferredWorktreeParentPath: String? = nil,
     worktreesEnabled: Bool = false,
-    workspaceID: UUID? = nil,
-    workspaceName: String? = nil,
+    workspaceID: UUID,
+    workspaceName: String,
     workspaceKind: WorkspaceKindDTO = .local
   ) {
     self.id = id

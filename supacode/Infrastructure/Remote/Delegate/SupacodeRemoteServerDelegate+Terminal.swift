@@ -43,6 +43,9 @@ extension SupacodeRemoteServerDelegate {
     // the Mac last rendered (assignment may start diverting output).
     let snapshotBytes = RemoteTerminalControl.readCells(paneID: paneID)
       .map(RemoteTerminalSnapshotBuilder.buildBytes(from:))
+    // `assign` fires `onOwnershipChanged`, which applies the taking client's
+    // stored theme (see the delegate's init). No explicit apply here to avoid
+    // recoloring the surface twice.
     PaneOwnershipStore.shared.assign(paneID: paneID, to: clientID)
     RemoteTerminalStreamer.shared.attach(paneID: paneID)
     if let snapshotBytes, !snapshotBytes.isEmpty {
@@ -55,6 +58,10 @@ extension SupacodeRemoteServerDelegate {
   func releasePane(paneID: UUID, clientID: UUID) {
     guard PaneOwnershipStore.shared.isOwnedBy(clientID: clientID, paneID: paneID) else { return }
     RemoteTerminalStreamer.shared.detach(paneID: paneID)
+    // Revert the surface to the Mac's base theme; `releaseToMac` also triggers
+    // the ownership callback which reverts, but keeping it here makes the
+    // release path self-contained.
+    revertClientTheme(paneID: paneID)
     // The ownership-changed callback (init) also detaches on release; the
     // explicit detach above just keeps this path self-contained.
     PaneOwnershipStore.shared.releaseToMac(paneID: paneID)
@@ -98,27 +105,95 @@ extension SupacodeRemoteServerDelegate {
   }
 
   func getDeviceTheme() -> DeviceThemeEventDTO? {
-    // v1: Supacode does not export its terminal theme to remote clients.
-    nil
+    // The Mac's current terminal colors, read from any live surface's runtime
+    // (all surfaces share one runtime / base config). Mirrors Muxy's
+    // `ThemeService.currentThemeColors()`.
+    guard let runtime = anyLiveRuntime(),
+      let colors = runtime.deviceThemeColors()
+    else { return nil }
+    return DeviceThemeEventDTO(
+      fg: colors.foreground,
+      bg: colors.background,
+      palette: colors.palette.isEmpty ? nil : colors.palette
+    )
   }
 
   // MARK: - Client theme / lifecycle.
 
   func setClientTheme(_ theme: ClientThemeDTO?, clientID: UUID) {
-    // Storage only: Supacode does not recolor a taken-over surface with the
-    // remote client's theme (Muxy does); the snapshot carries absolute SGR
-    // colors, so the remote render is still faithful.
     ClientThemeStore.shared.setTheme(theme, for: clientID)
+    // Recolor every pane this client owns with the (capped) stored theme, so a
+    // theme update mid-session takes effect immediately. Muxy mirrors this.
+    let stored = ClientThemeStore.shared.theme(for: clientID)
+    for paneID in PaneOwnershipStore.shared.panes(ownedBy: clientID) {
+      if let stored {
+        applyClientTheme(stored, paneID: paneID)
+      } else {
+        revertClientTheme(paneID: paneID)
+      }
+    }
   }
 
   func clientDisconnected(clientID: UUID) {
-    // Detach streaming for every pane the client owned BEFORE releasing:
-    // releaseAll's ownership callback also detaches per pane, but grabbing
-    // the list up front keeps teardown correct even if callbacks change.
+    // Detach streaming AND revert theming for every pane the client owned
+    // BEFORE releasing: releaseAll's ownership callback also detaches / reverts
+    // per pane, but grabbing the list up front keeps teardown correct even if
+    // callbacks change.
     for paneID in PaneOwnershipStore.shared.panes(ownedBy: clientID) {
       RemoteTerminalStreamer.shared.detach(paneID: paneID)
+      revertClientTheme(paneID: paneID)
     }
     PaneOwnershipStore.shared.releaseAll(clientID: clientID)
     ClientThemeStore.shared.clear(for: clientID)
+  }
+
+  // MARK: - Client theme helpers.
+
+  /// Recolors `paneID`'s surface for its new owner: the remote client's stored
+  /// theme when a client takes over, the Mac's base theme when it returns.
+  /// Mirrors Muxy's `applyOwnerTheme`.
+  func applyOwnerTheme(paneID: UUID, owner: PaneOwnerDTO) {
+    if case .remote(let clientID, _) = owner,
+      let theme = ClientThemeStore.shared.theme(for: clientID)
+    {
+      applyClientTheme(theme, paneID: paneID)
+    } else {
+      revertClientTheme(paneID: paneID)
+    }
+  }
+
+  /// Applies `theme` to the live surface for `paneID`, if it resolves.
+  func applyClientTheme(_ theme: ClientThemeDTO, paneID: UUID) {
+    guard let view = RemoteSurfaceLocator.surfaceView(for: paneID),
+      let surface = view.surface
+    else { return }
+    ClientThemeApplier.apply(theme, to: surface, runtime: view.ghosttyRuntime)
+  }
+
+  /// Reverts the live surface for `paneID` back to the Mac's base theme.
+  func revertClientTheme(paneID: UUID) {
+    guard let view = RemoteSurfaceLocator.surfaceView(for: paneID),
+      let surface = view.surface
+    else { return }
+    ClientThemeApplier.revert(surface, runtime: view.ghosttyRuntime)
+  }
+
+  /// The `GhosttyRuntime` backing any currently live remote-visible surface.
+  /// All surfaces share one runtime, so any live surface's runtime is
+  /// representative of the Mac's base config.
+  func anyLiveRuntime() -> GhosttyRuntime? {
+    for repository in repositories {
+      for worktree in repository.worktrees {
+        guard let state = terminalManager.stateIfExists(for: worktree.id) else { continue }
+        for tab in state.tabManager.tabs {
+          for surfaceID in state.surfaceIDs(inTab: tab.id) {
+            if let view = RemoteSurfaceLocator.surfaceView(for: surfaceID) {
+              return view.ghosttyRuntime
+            }
+          }
+        }
+      }
+    }
+    return nil
   }
 }

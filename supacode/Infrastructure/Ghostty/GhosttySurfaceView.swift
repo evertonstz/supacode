@@ -73,6 +73,10 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   private let runtime: GhosttyRuntime
+  /// The runtime that owns this surface's base config. Exposed so the remote
+  /// server can build a per-surface client-theme overlay (and revert to the
+  /// base config) without reaching into private state.
+  var ghosttyRuntime: GhosttyRuntime { runtime }
   let id: UUID
   let bridge: GhosttySurfaceBridge
   private(set) var surface: ghostty_surface_t?

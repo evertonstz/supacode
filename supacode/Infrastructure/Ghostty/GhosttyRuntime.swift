@@ -923,6 +923,65 @@ final class GhosttyRuntime {
     return NSColor(ghostty: color)
   }
 
+  // MARK: - Base config access (remote client theming).
+
+  /// The runtime's finalized base `ghostty_config_t`. Used as the revert target
+  /// when a remote client releases a pane it had recolored; the caller must not
+  /// free it (the runtime owns its lifetime).
+  func baseConfig() -> ghostty_config_t? {
+    config
+  }
+
+  /// A clone of the runtime's base config the caller owns and MUST free with
+  /// `ghostty_config_free`. Used to build a per-surface client theme overlay
+  /// without mutating the shared base config.
+  func cloneConfig() -> ghostty_config_t? {
+    config.flatMap(ghostty_config_clone)
+  }
+
+  /// The Mac's current terminal colors: foreground, background, and the
+  /// 16-entry ANSI palette, all as `0xRRGGBB` values.
+  struct DeviceThemeColors {
+    let foreground: UInt32
+    let background: UInt32
+    /// The 16 ANSI palette colors, or empty when the config has no palette.
+    let palette: [UInt32]
+  }
+
+  /// The Mac's current terminal colors, or nil when the base config or its
+  /// foreground/background cannot be read. Mirrors Muxy's
+  /// `ThemeService.currentThemeColors()` reading path.
+  func deviceThemeColors() -> DeviceThemeColors? {
+    guard let config else { return nil }
+    guard let foreground = Self.rgb(config: config, key: "foreground"),
+      let background = Self.rgb(config: config, key: "background")
+    else { return nil }
+    var palette = ghostty_config_palette_s()
+    let paletteKey = "palette"
+    let palettePresent = ghostty_config_get(
+      config, &palette, paletteKey, UInt(paletteKey.lengthOfBytes(using: .utf8)))
+    let colors: [UInt32] = palettePresent
+      ? withUnsafePointer(to: &palette.colors) {
+        $0.withMemoryRebound(to: ghostty_config_color_s.self, capacity: 256) { buffer in
+          (0..<16).map { Self.rgb(color: buffer[$0]) }
+        }
+      }
+      : []
+    return DeviceThemeColors(foreground: foreground, background: background, palette: colors)
+  }
+
+  private static func rgb(config: ghostty_config_t, key: String) -> UInt32? {
+    var color = ghostty_config_color_s()
+    guard ghostty_config_get(config, &color, key, UInt(key.lengthOfBytes(using: .utf8))) else {
+      return nil
+    }
+    return rgb(color: color)
+  }
+
+  private static func rgb(color: ghostty_config_color_s) -> UInt32 {
+    (UInt32(color.r) << 16) | (UInt32(color.g) << 8) | UInt32(color.b)
+  }
+
   private static func keyboardShortcut(for trigger: ghostty_input_trigger_s) -> KeyboardShortcut? {
     let key: KeyEquivalent
     switch trigger.tag {

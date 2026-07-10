@@ -18,6 +18,16 @@ extension SupacodeRemoteServerDelegate {
     server?.broadcast(MuxyEvent(event: .paneOwnershipChanged, data: .paneOwnership(dto)))
   }
 
+  // MARK: - Theme.
+
+  /// Broadcasts the Mac's current terminal colors to connected clients when the
+  /// runtime config (theme) changes. Skips when no colors can be read (e.g. no
+  /// live surface yet). Mirrors Muxy's `broadcastTheme`.
+  func broadcastTheme() {
+    guard let dto = getDeviceTheme() else { return }
+    server?.broadcast(MuxyEvent(event: .themeChanged, data: .deviceTheme(dto)))
+  }
+
   // MARK: - Observation loops (ported structure from Muxy).
 
   func observeWorkspaceState() {

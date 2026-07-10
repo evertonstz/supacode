@@ -34,6 +34,9 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
   /// Notification ids already forwarded (or present at startup); only ids
   /// outside this set broadcast `notificationReceived`.
   var seenNotificationIDs: Set<UUID> = []
+  /// Observer for `.ghosttyRuntimeConfigDidChange` (the Mac's terminal theme
+  /// changed); removed on deinit.
+  var themeChangeObserver: NSObjectProtocol?
 
   init(store: StoreOf<AppFeature>, terminalManager: WorktreeTerminalManager) {
     self.store = store
@@ -44,6 +47,9 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
       if case .mac = owner {
         RemoteTerminalStreamer.shared.detach(paneID: paneID)
       }
+      // Recolor the surface to reflect its new owner: a remote client's stored
+      // theme when it takes over, the Mac's base theme when it returns.
+      self?.applyOwnerTheme(paneID: paneID, owner: owner)
       // Nudge the Mac-side NSView to reflow to its own bounds now that
       // ownership changed (the resize guard no-ops while remote-owned).
       RemoteSurfaceLocator.surfaceView(for: paneID)?.remoteOwnershipDidChange()
@@ -59,12 +65,29 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     observeWorkspaceState()
     observeProjectsState()
     startNotificationPolling()
+    // Observe the Ghostty runtime's config-change signal (the Mac's terminal
+    // theme changed) and rebroadcast the device theme. This is a service
+    // observing a runtime notification (exactly what Muxy does with
+    // `.themeDidChange`), NOT reducer-to-reducer communication, so it is within
+    // the CLAUDE.md "no NSNotification between reducers" rule.
+    themeChangeObserver = NotificationCenter.default.addObserver(
+      forName: .ghosttyRuntimeConfigDidChange,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.broadcastTheme()
+      }
+    }
   }
 
   isolated deinit {
     workspaceBroadcastTask?.cancel()
     projectsBroadcastTask?.cancel()
     notificationPollTask?.cancel()
+    if let themeChangeObserver {
+      NotificationCenter.default.removeObserver(themeChangeObserver)
+    }
   }
 
   // MARK: - Wire id mapping.
