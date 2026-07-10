@@ -33,6 +33,7 @@ nonisolated struct RemoteVCSService: Sendable {
 
   private static let logger = SupaLogger("RemoteVCS")
   private let shell: ShellClient
+  private let prCache = RemoteVCSPRCache()
 
   init(shell: ShellClient = .live) {
     self.shell = shell
@@ -110,17 +111,39 @@ nonisolated struct RemoteVCSService: Sendable {
     }
   }
 
+  /// Like `gh(_:repoPath:)` but returns "" instead of throwing (and does not
+  /// log), for informational reads whose nonzero exit is expected — e.g.
+  /// `gh pr view` exits 1 when the branch simply has no PR, which must not be
+  /// surfaced as an error on every status poll.
+  private func ghAllowingFailure(_ arguments: [String], repoPath: String) async -> String {
+    guard let executable = try? await ghExecutableURL() else { return "" }
+    do {
+      return try await shell.run(executable, arguments, URL(fileURLWithPath: repoPath)).stdout
+    } catch let error as ShellClientError {
+      return error.stdout
+    } catch {
+      return ""
+    }
+  }
+
   // MARK: - Status.
 
   /// Branch, ahead/behind, and staged/changed files from a single
-  /// `git status --porcelain=v2 --branch` pass, plus the default branch.
-  /// `pullRequest` is intentionally nil in v1.
-  func status(repoPath: String) async -> VCSStatusDTO? {
+  /// `git status --porcelain=v2 --branch` pass, plus the default branch and the
+  /// branch's pull-request status. The default-branch and PR lookups run
+  /// concurrently with each other (the porcelain read is local and already
+  /// done); the PR lookup is best-effort and never fails the status read.
+  func status(repoPath: String, refreshPullRequest: Bool = false) async -> VCSStatusDTO? {
     guard let output = try? await git(["status", "--porcelain=v2", "--branch"], repoPath: repoPath) else {
       return nil
     }
     let parsed = Self.parsePorcelainV2(output)
-    let defaultBranch = await defaultBranch(repoPath: repoPath)
+    async let defaultBranchTask = defaultBranch(repoPath: repoPath)
+    async let pullRequestTask = pullRequest(
+      repoPath: repoPath,
+      branch: parsed.branch,
+      forceRefresh: refreshPullRequest
+    )
     return VCSStatusDTO(
       branch: parsed.branch,
       aheadCount: parsed.ahead,
@@ -128,9 +151,36 @@ nonisolated struct RemoteVCSService: Sendable {
       hasUpstream: parsed.hasUpstream,
       stagedFiles: parsed.staged,
       changedFiles: parsed.changed,
-      defaultBranch: defaultBranch,
-      pullRequest: nil
+      defaultBranch: await defaultBranchTask,
+      pullRequest: await pullRequestTask
     )
+  }
+
+  /// The branch's pull-request status via `gh pr view`, served from a short-TTL
+  /// cache. Best-effort: no branch, no PR, missing `gh`, or a non-GitHub remote
+  /// all resolve to nil (and nil is cached so branches without a PR don't
+  /// re-shell `gh` every poll).
+  func pullRequest(
+    repoPath: String,
+    branch rawBranch: String,
+    forceRefresh: Bool = false
+  ) async -> VCSPullRequestDTO? {
+    let branch = rawBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+    // `git status --porcelain=v2` reports a detached HEAD as `(detached)`.
+    guard !branch.isEmpty, branch != "(detached)" else { return nil }
+    let key = RemoteVCSPRCache.Key(repoPath: repoPath, branch: branch)
+    if !forceRefresh, case .hit(let cached) = await prCache.lookup(key) { return cached }
+    let info = await fetchPullRequest(repoPath: repoPath, branch: branch)
+    await prCache.store(info, for: key)
+    return info
+  }
+
+  private func fetchPullRequest(repoPath: String, branch: String) async -> VCSPullRequestDTO? {
+    let output = await ghAllowingFailure(
+      ["pr", "view", branch, "--json", RemoteVCSPRParser.jsonFields.joined(separator: ",")],
+      repoPath: repoPath
+    )
+    return RemoteVCSPRParser.pullRequest(from: output)
   }
 
   func defaultBranch(repoPath: String) async -> String {

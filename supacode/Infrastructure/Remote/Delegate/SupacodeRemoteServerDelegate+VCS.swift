@@ -31,8 +31,11 @@ extension SupacodeRemoteServerDelegate {
   }
 
   func vcsRefresh(projectID: UUID) async -> VCSStatusDTO? {
-    // No cache layer in v1, so refresh and get are the same fresh read.
-    await getVCSStatus(projectID: projectID)
+    // Git state is always read fresh; `refreshPullRequest` also bypasses the
+    // PR cache so an explicit refresh re-fetches PR status (checks, mergeable)
+    // rather than serving a value cached from a prior `getVCSStatus`.
+    guard let repoPath = try? repoPath(projectID: projectID) else { return nil }
+    return await vcs.status(repoPath: repoPath, refreshPullRequest: true)
   }
 
   func vcsCommit(projectID: UUID, message: String, stageAll: Bool) async throws {
