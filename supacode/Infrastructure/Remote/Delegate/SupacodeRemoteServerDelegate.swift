@@ -290,8 +290,9 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
       name: worktree.name,
       path: worktree.workingDirectory.path(percentEncoded: false),
       // For attached git worktrees Supacode's `name` IS the branch name;
-      // detached / folder worktrees have no branch.
-      branch: (worktree.kind == .git && worktree.isAttached) ? worktree.name : nil,
+      // detached / folder worktrees have no branch, so send "" (the client
+      // requires a non-optional string and falls back to `name` for display).
+      branch: (worktree.kind == .git && worktree.isAttached) ? worktree.name : "",
       isPrimary: isPrimary,
       canBeRemoved: !isPrimary,
       createdAt: worktree.createdAt ?? Date(timeIntervalSince1970: 0)
