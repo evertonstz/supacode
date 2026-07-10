@@ -39,7 +39,8 @@ extension SupacodeRemoteServerDelegate {
   }
 
   func vcsCommit(projectID: UUID, message: String, stageAll: Bool) async throws {
-    try await vcs.commit(repoPath: repoPath(projectID: projectID), message: message, stageAll: stageAll)
+    try await vcs.commit(
+      repoPath: repoPath(projectID: projectID), message: message, stageAll: stageAll)
   }
 
   func vcsPush(projectID: UUID) async throws {
@@ -118,13 +119,12 @@ extension SupacodeRemoteServerDelegate {
 
   // MARK: - Worktree add / remove (via existing reducer actions).
 
-  /// Approximation: Supacode's creation flow (`createWorktreeInRepository`)
-  /// derives the worktree from a single branch name, so `name` is ignored in
-  /// favor of `branch`, and `createBranch == false` (checkout of an existing
-  /// branch) follows the same path — the flow reuses an existing local branch
-  /// of that name. The action is fired into the store (so the sidebar,
-  /// pending rows, and terminal wiring behave exactly like a local creation)
-  /// and the store is then polled for the materialized worktree.
+  /// Muxy sends `name` (worktree folder), `branch`, and a `createBranch`
+  /// toggle. Supacode's own creation flow only creates NEW branches (and
+  /// rejects existing names), so `RemoteWorktreeCreationPlan` pre-validates the
+  /// request against live git facts and picks one of three paths — instantly
+  /// rejecting bad requests with an exact message rather than letting the
+  /// reducer fail silently into a timeout.
   func vcsAddWorktree(
     projectID: UUID,
     name: String,
@@ -135,38 +135,137 @@ extension SupacodeRemoteServerDelegate {
     guard let repository = repository(for: projectID) else {
       throw RemoteVCSError.projectNotFound
     }
-    let branchName = branch.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !branchName.isEmpty else {
-      throw RemoteVCSError.invalidInput("Branch name is required.")
+    guard repository.isGitRepository else {
+      throw RemoteVCSError.invalidInput("Worktrees are only supported for git repositories.")
     }
-    if repository.worktrees.contains(where: { $0.name == branchName }) {
-      throw RemoteVCSError.invalidInput("A worktree for this branch already exists.")
+
+    let repoPath = repository.rootURL.path(percentEncoded: false)
+    let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Git facts for the pure planner.
+    async let localBranchesTask = vcs.localBranches(repoPath: repoPath)
+    async let branchValidTask = vcs.isValidBranchName(repoPath: repoPath, branch: trimmedBranch)
+    let existingWorktreeBranches = repository.worktrees.compactMap { worktree in
+      (worktree.kind == .git && worktree.isAttached) ? worktree.name : nil
     }
+    let plan = RemoteWorktreeCreationPlan.resolve(
+      name: name,
+      branch: branch,
+      createBranch: createBranch,
+      facts: RemoteWorktreeCreationPlan.GitFacts(
+        localBranches: await localBranchesTask,
+        existingWorktreeBranches: existingWorktreeBranches,
+        branchIsValid: await branchValidTask
+      )
+    )
+
+    switch plan {
+    case .reject(let message):
+      throw RemoteVCSError.invalidInput(message)
+    case .createNewBranch(let branch, let folderName):
+      return try await createNewBranchWorktree(
+        repository: repository,
+        projectID: projectID,
+        branch: branch,
+        folderName: folderName,
+        baseBranch: baseBranch
+      )
+    case .checkoutExisting(let branch, let folderName):
+      return try await checkoutExistingWorktree(
+        repository: repository,
+        branch: branch,
+        folderName: folderName
+      )
+    }
+  }
+
+  /// New-branch worktree via the reducer's create flow. A remote-tagged
+  /// `pendingID` lets the poll distinguish success (the real worktree lands)
+  /// from failure (the reducer drops our pending row without materializing a
+  /// worktree) — so a rejected creation surfaces promptly instead of hanging.
+  private func createNewBranchWorktree(
+    repository: Repository,
+    projectID: UUID,
+    branch: String,
+    folderName: String?,
+    baseBranch: String?
+  ) async throws -> WorktreeDTO {
     let trimmedBase = baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
     let baseRefSource: RepositoriesFeature.WorktreeCreationBaseRefSource =
-      (createBranch && trimmedBase?.isEmpty == false)
-      ? .explicit(trimmedBase) : .repositorySetting
+      (trimmedBase?.isEmpty == false) ? .explicit(trimmedBase) : .repositorySetting
+    let placement = folderName.map { WorktreePlacementOverride(name: $0) }
+    let pendingID = WorktreeID("pending:remote:\(UUID().uuidString)")
     store.send(
       .repositories(
         .createWorktreeInRepository(
           repositoryID: repository.id,
-          nameSource: .explicit(branchName),
+          nameSource: .explicit(branch),
           baseRefSource: baseRefSource,
-          fetchOrigin: false
+          fetchOrigin: false,
+          placement: placement,
+          pendingID: pendingID
         )
       )
     )
-    // Poll for the worktree to materialize (creation runs the git stream +
-    // reload pipeline). 60s bound; failures surface as a timeout with the
-    // Supacode-side alert carrying the specifics.
-    for _ in 0..<120 {
+    // ~20s bound. Each tick: real worktree present -> success; else if our
+    // pending row is gone the reducer rejected/failed the creation.
+    for _ in 0..<40 {
       try await Task.sleep(for: .milliseconds(500))
-      let created = self.repository(for: projectID)?.worktrees.first { $0.name == branchName }
-      if let created {
+      if let created = materializedWorktree(in: repository.id, branch: branch) {
         return worktreeDTO(created)
+      }
+      let pendingPresent = store.repositories.pendingWorktrees.contains { $0.id == pendingID }
+      if !pendingPresent {
+        throw RemoteVCSError.commandFailed(
+          "Worktree creation was rejected. Check Supacode for details."
+        )
       }
     }
     throw RemoteVCSError.timedOut("Worktree creation did not complete in time.")
+  }
+
+  /// Checks out an existing branch into a new worktree via a direct
+  /// `git worktree add`, placed with the same base-directory rules as a local
+  /// creation, then reloads repositories so the worktree wires into the
+  /// sidebar. This is the one path that bypasses the reducer's create pipeline
+  /// (Supacode has no existing-branch creation action).
+  private func checkoutExistingWorktree(
+    repository: Repository,
+    branch: String,
+    folderName: String?
+  ) async throws -> WorktreeDTO {
+    @Shared(.settingsFile) var settingsFile
+    @Shared(.repositorySettings(repository.rootURL, host: repository.host)) var repositorySettings
+    let baseDirectory = SupacodePaths.worktreeBaseDirectory(
+      for: repository.rootURL,
+      globalDefaultPath: settingsFile.global.defaultWorktreeBaseDirectoryPath,
+      repositoryOverridePath: repositorySettings.worktreeBaseDirectoryPath
+    )
+    let directory = SupacodePaths.previewWorktreeDirectory(
+      defaultBaseDirectory: baseDirectory,
+      repositoryRootURL: repository.rootURL,
+      nameOverride: folderName,
+      pathOverride: nil,
+      branchName: branch
+    )
+    try await vcs.addWorktreeCheckingOut(
+      repoPath: repository.rootURL.path(percentEncoded: false),
+      directory: directory.path(percentEncoded: false),
+      branch: branch
+    )
+    store.send(.repositories(.reloadRepositories(animated: false)))
+    for _ in 0..<40 {
+      try await Task.sleep(for: .milliseconds(500))
+      if let created = materializedWorktree(in: repository.id, branch: branch) {
+        return worktreeDTO(created)
+      }
+    }
+    throw RemoteVCSError.timedOut("Worktree checkout did not complete in time.")
+  }
+
+  /// The materialized (non-pending) worktree backing `branch`, re-read from
+  /// live store state.
+  private func materializedWorktree(in repositoryID: Repository.ID, branch: String) -> Worktree? {
+    store.repositories.repositories[id: repositoryID]?.worktrees.first { $0.name == branch }
   }
 
   /// Approximation: routes through `deleteWorktreeApply` (the confirmed-delete
@@ -177,7 +276,8 @@ extension SupacodeRemoteServerDelegate {
     guard let repository = repository(for: projectID) else {
       throw RemoteVCSError.projectNotFound
     }
-    guard let worktree = repository.worktrees.first(where: { Self.wireID(for: $0.id) == worktreeID })
+    guard
+      let worktree = repository.worktrees.first(where: { Self.wireID(for: $0.id) == worktreeID })
     else {
       throw RemoteVCSError.worktreeNotFound
     }
@@ -185,7 +285,7 @@ extension SupacodeRemoteServerDelegate {
       throw RemoteVCSError.invalidInput("The primary worktree cannot be removed.")
     }
     store.send(.repositories(.deleteWorktreeApply(worktree.id, repository.id)))
-    for _ in 0..<120 {
+    for _ in 0..<40 {
       try await Task.sleep(for: .milliseconds(500))
       let stillPresent = self.repository(for: projectID)?.worktrees[id: worktree.id] != nil
       if !stillPresent { return }

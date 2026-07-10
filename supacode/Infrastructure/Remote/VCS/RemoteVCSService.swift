@@ -50,7 +50,8 @@ nonisolated struct RemoteVCSService: Sendable {
     do {
       return try await shell.run(env, ["git", "-C", repoPath] + arguments, nil).stdout
     } catch let error as ShellClientError {
-      let message = Self.failureMessage(error, fallback: "git \(arguments.joined(separator: " ")) failed")
+      let message = Self.failureMessage(
+        error, fallback: "git \(arguments.joined(separator: " ")) failed")
       Self.logger.error("git \(arguments.joined(separator: " ")) failed: \(message)")
       throw RemoteVCSError.commandFailed(message)
     }
@@ -105,7 +106,8 @@ nonisolated struct RemoteVCSService: Sendable {
     do {
       return try await shell.run(executable, arguments, URL(fileURLWithPath: repoPath)).stdout
     } catch let error as ShellClientError {
-      let message = Self.failureMessage(error, fallback: "gh \(arguments.joined(separator: " ")) failed")
+      let message = Self.failureMessage(
+        error, fallback: "gh \(arguments.joined(separator: " ")) failed")
       Self.logger.error("gh \(arguments.joined(separator: " ")) failed: \(message)")
       throw RemoteVCSError.commandFailed(message)
     }
@@ -134,7 +136,8 @@ nonisolated struct RemoteVCSService: Sendable {
   /// concurrently with each other (the porcelain read is local and already
   /// done); the PR lookup is best-effort and never fails the status read.
   func status(repoPath: String, refreshPullRequest: Bool = false) async -> VCSStatusDTO? {
-    guard let output = try? await git(["status", "--porcelain=v2", "--branch"], repoPath: repoPath) else {
+    guard let output = try? await git(["status", "--porcelain=v2", "--branch"], repoPath: repoPath)
+    else {
       return nil
     }
     let parsed = Self.parsePorcelainV2(output)
@@ -261,10 +264,12 @@ nonisolated struct RemoteVCSService: Sendable {
       path = String(path[..<tab])
     }
     if xStatus != "." {
-      result.staged.append(GitFileDTO(path: path, status: statusDTO(for: xStatus), isUntracked: false))
+      result.staged.append(
+        GitFileDTO(path: path, status: statusDTO(for: xStatus), isUntracked: false))
     }
     if yStatus != "." {
-      result.changed.append(GitFileDTO(path: path, status: statusDTO(for: yStatus), isUntracked: false))
+      result.changed.append(
+        GitFileDTO(path: path, status: statusDTO(for: yStatus), isUntracked: false))
     }
   }
 
@@ -355,6 +360,43 @@ nonisolated struct RemoteVCSService: Sendable {
 
   func createBranch(repoPath: String, name: String) async throws {
     try await git(["switch", "-c", name], repoPath: repoPath)
+  }
+
+  // MARK: - Worktree checkout support.
+
+  /// Local branch short-names. Best-effort: returns [] on failure so the
+  /// worktree planner can still validate the rest of the request.
+  func localBranches(repoPath: String) async -> [String] {
+    let output = await gitAllowingFailure(
+      ["branch", "--format=%(refname:short)"], repoPath: repoPath)
+    return
+      output
+      .split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+  }
+
+  /// Whether `branch` is a syntactically valid git branch name, via
+  /// `git check-ref-format --branch` (exit 0 == valid) — the same validator
+  /// `GitClient` uses locally.
+  func isValidBranchName(repoPath: String, branch: String) async -> Bool {
+    guard !branch.isEmpty else { return false }
+    let env = URL(fileURLWithPath: "/usr/bin/env")
+    do {
+      _ = try await shell.run(
+        env, ["git", "-C", repoPath, "check-ref-format", "--branch", branch], nil
+      )
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /// Checks out an existing branch into a new worktree directory via
+  /// `git worktree add <directory> <branch>`. Throws with git's stderr (e.g.
+  /// "already checked out") so the server surfaces it as a 500 message.
+  func addWorktreeCheckingOut(repoPath: String, directory: String, branch: String) async throws {
+    try await git(["worktree", "add", directory, branch], repoPath: repoPath)
   }
 
   // MARK: - Diff.
@@ -507,7 +549,8 @@ nonisolated struct RemoteVCSService: Sendable {
     }
     let output = try await gh(arguments, repoPath: repoPath)
     guard let url = Self.pullRequestURL(in: output) else {
-      throw RemoteVCSError.commandFailed("gh pr create succeeded but no PR URL was found in its output.")
+      throw RemoteVCSError.commandFailed(
+        "gh pr create succeeded but no PR URL was found in its output.")
     }
     let number = Int(url.split(separator: "/").last ?? "") ?? 0
     return VCSCreatePRResultDTO(url: url, number: number)
