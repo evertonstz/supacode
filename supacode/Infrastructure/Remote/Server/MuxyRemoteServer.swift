@@ -33,14 +33,15 @@ public protocol MuxyRemoteServerDelegate: AnyObject {
   func listProjects() -> [ProjectDTO]
   func listWorkspaces() -> [WorkspaceInfoDTO]
   func listProjectsByWorkspace(workspaceID: UUID) -> [ProjectDTO]
-  func selectProject(_ projectID: UUID)
+  func selectProject(_ projectID: UUID, clientID: UUID)
   func listWorktrees(projectID: UUID) -> [WorktreeDTO]
-  func selectWorktree(projectID: UUID, worktreeID: UUID)
-  func getWorkspace(projectID: UUID) -> WorkspaceDTO?
-  func createTab(projectID: UUID, areaID: UUID?, kind: TabKindDTO) -> TabDTO?
+  func selectWorktree(projectID: UUID, worktreeID: UUID, clientID: UUID)
+  func getWorkspace(projectID: UUID, clientID: UUID) -> WorkspaceDTO?
+  func createTab(projectID: UUID, areaID: UUID?, kind: TabKindDTO, clientID: UUID) -> TabDTO?
   func closeTab(projectID: UUID, areaID: UUID, tabID: UUID)
   func selectTab(projectID: UUID, areaID: UUID, tabID: UUID)
-  func splitArea(projectID: UUID, areaID: UUID, direction: SplitDirectionDTO, position: SplitPositionDTO)
+  func splitArea(
+    projectID: UUID, areaID: UUID, direction: SplitDirectionDTO, position: SplitPositionDTO)
   func closeArea(projectID: UUID, areaID: UUID)
   func focusArea(projectID: UUID, areaID: UUID)
   func sendTerminalInput(paneID: UUID, bytes: Data, clientID: UUID)
@@ -67,9 +68,11 @@ public protocol MuxyRemoteServerDelegate: AnyObject {
   func vcsListBranches(projectID: UUID) async throws -> VCSBranchesDTO
   func vcsSwitchBranch(projectID: UUID, branch: String) async throws
   func vcsCreateBranch(projectID: UUID, name: String) async throws
-  func vcsCreatePR(projectID: UUID, title: String, body: String, baseBranch: String?, draft: Bool) async throws
+  func vcsCreatePR(projectID: UUID, title: String, body: String, baseBranch: String?, draft: Bool)
+    async throws
     -> VCSCreatePRResultDTO
-  func vcsMergePullRequest(projectID: UUID, number: Int, method: VCSMergeMethodDTO, deleteBranch: Bool) async throws
+  func vcsMergePullRequest(
+    projectID: UUID, number: Int, method: VCSMergeMethodDTO, deleteBranch: Bool) async throws
   func vcsAddWorktree(
     projectID: UUID,
     name: String,
@@ -82,9 +85,10 @@ public protocol MuxyRemoteServerDelegate: AnyObject {
   func getProjectLogo(projectID: UUID) -> ProjectLogoDTO?
   func listNotifications() -> [NotificationDTO]
   func markNotificationRead(_ notificationID: UUID)
-  func extensionRequest(extension: String, action: String, payload: MuxyJSON, clientID: UUID) async -> Result<
-    MuxyJSON, MuxyError
-  >
+  func extensionRequest(extension: String, action: String, payload: MuxyJSON, clientID: UUID) async
+    -> Result<
+      MuxyJSON, MuxyError
+    >
 }
 
 public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
@@ -155,6 +159,12 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
       else { return }
       self.connections[clientID]?.send(data)
     }
+  }
+
+  /// The currently authenticated client ids, so the delegate can fan out
+  /// per-client events (each client can be viewing a different worktree).
+  public func authenticatedClientIDs() -> [UUID] {
+    queue.sync { Array(authenticatedClients) }
   }
 
   public func disconnect(clientID: UUID) {
@@ -356,7 +366,7 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
       guard case .selectProject(let params) = request.params else {
         return MuxyResponse(id: request.id, error: .invalidParams)
       }
-      delegate.selectProject(params.projectID)
+      delegate.selectProject(params.projectID, clientID: clientID)
       return MuxyResponse(id: request.id, result: .ok)
 
     case .listWorktrees:
@@ -370,14 +380,16 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
       guard case .selectWorktree(let params) = request.params else {
         return MuxyResponse(id: request.id, error: .invalidParams)
       }
-      delegate.selectWorktree(projectID: params.projectID, worktreeID: params.worktreeID)
+      delegate.selectWorktree(
+        projectID: params.projectID, worktreeID: params.worktreeID, clientID: clientID)
       return MuxyResponse(id: request.id, result: .ok)
 
     case .getWorkspace:
       guard case .getWorkspace(let params) = request.params else {
         return MuxyResponse(id: request.id, error: .invalidParams)
       }
-      guard let workspace = delegate.getWorkspace(projectID: params.projectID) else {
+      guard let workspace = delegate.getWorkspace(projectID: params.projectID, clientID: clientID)
+      else {
         return MuxyResponse(id: request.id, error: .notFound)
       }
       return MuxyResponse(id: request.id, result: .workspace(workspace))
@@ -386,7 +398,10 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
       guard case .createTab(let params) = request.params else {
         return MuxyResponse(id: request.id, error: .invalidParams)
       }
-      guard let tab = delegate.createTab(projectID: params.projectID, areaID: params.areaID, kind: params.kind) else {
+      guard
+        let tab = delegate.createTab(
+          projectID: params.projectID, areaID: params.areaID, kind: params.kind, clientID: clientID)
+      else {
         return MuxyResponse(id: request.id, error: .internalError)
       }
       return MuxyResponse(id: request.id, result: .tab(tab))
@@ -495,10 +510,12 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         return MuxyResponse(id: request.id, error: .invalidParams)
       }
       do {
-        try await delegate.vcsCommit(projectID: params.projectID, message: params.message, stageAll: params.stageAll)
+        try await delegate.vcsCommit(
+          projectID: params.projectID, message: params.message, stageAll: params.stageAll)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsPush:
@@ -509,7 +526,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         try await delegate.vcsPush(projectID: params.projectID)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsPull:
@@ -520,7 +538,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         try await delegate.vcsPull(projectID: params.projectID)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsStageFiles:
@@ -531,7 +550,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         try await delegate.vcsStageFiles(projectID: params.projectID, paths: params.paths)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsUnstageFiles:
@@ -542,7 +562,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         try await delegate.vcsUnstageFiles(projectID: params.projectID, paths: params.paths)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsDiscardFiles:
@@ -557,7 +578,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         )
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsListBranches:
@@ -568,7 +590,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         let branches = try await delegate.vcsListBranches(projectID: params.projectID)
         return MuxyResponse(id: request.id, result: .vcsBranches(branches))
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsSwitchBranch:
@@ -579,7 +602,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         try await delegate.vcsSwitchBranch(projectID: params.projectID, branch: params.branch)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsCreateBranch:
@@ -590,7 +614,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         try await delegate.vcsCreateBranch(projectID: params.projectID, name: params.name)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsCreatePR:
@@ -607,7 +632,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         )
         return MuxyResponse(id: request.id, result: .vcsPRCreated(info))
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsMergePullRequest:
@@ -623,7 +649,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         )
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsAddWorktree:
@@ -640,7 +667,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         )
         return MuxyResponse(id: request.id, result: .worktrees([worktree]))
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsRemoveWorktree:
@@ -648,10 +676,12 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         return MuxyResponse(id: request.id, error: .invalidParams)
       }
       do {
-        try await delegate.vcsRemoveWorktree(projectID: params.projectID, worktreeID: params.worktreeID)
+        try await delegate.vcsRemoveWorktree(
+          projectID: params.projectID, worktreeID: params.worktreeID)
         return MuxyResponse(id: request.id, result: .ok)
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .vcsGetDiff:
@@ -666,7 +696,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         )
         return MuxyResponse(id: request.id, result: .vcsDiff(diff))
       } catch {
-        return MuxyResponse(id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
+        return MuxyResponse(
+          id: request.id, error: MuxyError(code: 500, message: error.localizedDescription))
       }
 
     case .getProjectLogo:
@@ -746,7 +777,8 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
       )
       switch result {
       case .success(let payload):
-        return MuxyResponse(id: request.id, result: .extensionResult(ExtensionResultDTO(payload: payload)))
+        return MuxyResponse(
+          id: request.id, result: .extensionResult(ExtensionResultDTO(payload: payload)))
       case .failure(let error):
         return MuxyResponse(id: request.id, error: error)
       }

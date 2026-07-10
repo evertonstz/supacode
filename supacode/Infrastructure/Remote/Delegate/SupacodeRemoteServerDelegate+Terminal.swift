@@ -8,6 +8,7 @@
 // here, matching Muxy's delegate.
 
 import Foundation
+import IdentifiedCollections
 import SupacodeSettingsShared
 
 extension SupacodeRemoteServerDelegate {
@@ -48,6 +49,14 @@ extension SupacodeRemoteServerDelegate {
     // recoloring the surface twice.
     PaneOwnershipStore.shared.assign(paneID: paneID, to: clientID)
     RemoteTerminalStreamer.shared.attach(paneID: paneID)
+    // Pin the client's viewed worktree to the one hosting this pane, so a Mac
+    // (or other client) worktree switch can't drag this client off the pane it
+    // is now controlling.
+    if let worktreeID = RemoteSurfaceLocator.worktreeID(for: paneID),
+      let repository = repositories.first(where: { $0.worktrees[id: worktreeID] != nil })
+    {
+      setViewedWorktree(worktreeID, repositoryID: repository.id, clientID: clientID)
+    }
     if let snapshotBytes, !snapshotBytes.isEmpty {
       let dto = TerminalOutputEventDTO(paneID: paneID, bytes: snapshotBytes)
       server?.send(MuxyEvent(event: .terminalSnapshot, data: .terminalSnapshot(dto)), to: clientID)
@@ -145,6 +154,8 @@ extension SupacodeRemoteServerDelegate {
     }
     PaneOwnershipStore.shared.releaseAll(clientID: clientID)
     ClientThemeStore.shared.clear(for: clientID)
+    // Forget the client's per-client worktree view so a reconnect starts clean.
+    clientViewedWorktree.removeValue(forKey: clientID)
   }
 
   // MARK: - Client theme helpers.

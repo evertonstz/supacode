@@ -33,6 +33,12 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
   var workspaceBroadcastTask: Task<Void, Never>?
   var projectsBroadcastTask: Task<Void, Never>?
   var notificationPollTask: Task<Void, Never>?
+  /// Per-client viewed worktree, keyed `[clientID: [repositoryID: worktreeID]]`.
+  /// Each connected client browses worktrees independently of the Mac's global
+  /// selection (and of other clients), so `getWorkspace` / `workspaceChanged`
+  /// are resolved and broadcast per client rather than from the shared
+  /// selection. Cleared on disconnect.
+  var clientViewedWorktree: [UUID: [Repository.ID: Worktree.ID]] = [:]
   /// Notification ids already forwarded (or present at startup); only ids
   /// outside this set broadcast `notificationReceived`.
   var seenNotificationIDs: Set<UUID> = []
@@ -268,17 +274,25 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     workspaceProjectSnapshots().first { $0.workspace.id == workspaceID }?.projects ?? []
   }
 
-  func selectProject(_ projectID: UUID) {
+  func selectProject(_ projectID: UUID, clientID: UUID) {
     guard let repository = repository(for: projectID) else { return }
-    if let selectedID = store.repositories.selectedWorktreeID,
-      repository.worktrees[id: selectedID] != nil
-    {
-      return  // Already on this project.
-    }
-    let target =
-      repository.worktrees.first(where: Self.isPrimaryWorktree) ?? repository.worktrees.first
-    guard let target else { return }
-    store.send(.repositories(.selectWorktree(target.id)))
+    // Opening a project pins the client's viewed worktree to its current
+    // choice (or the repo default). It does NOT touch the Mac's global
+    // selection — each client browses independently.
+    guard let worktree = viewedWorktree(projectID: projectID, clientID: clientID) else { return }
+    setViewedWorktree(worktree.id, repositoryID: repository.id, clientID: clientID)
+    pushWorkspace(projectID: projectID, clientID: clientID)
+  }
+
+  func setViewedWorktree(_ worktreeID: Worktree.ID, repositoryID: Repository.ID, clientID: UUID) {
+    clientViewedWorktree[clientID, default: [:]][repositoryID] = worktreeID
+  }
+
+  /// Sends one client the workspace snapshot for its currently-viewed worktree
+  /// of `projectID` (empty tab area when that worktree has no live state yet).
+  func pushWorkspace(projectID: UUID, clientID: UUID) {
+    guard let dto = getWorkspace(projectID: projectID, clientID: clientID) else { return }
+    server?.send(MuxyEvent(event: .workspaceChanged, data: .workspace(dto)), to: clientID)
   }
 
   // MARK: - Worktrees.
@@ -304,33 +318,64 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     return repository.worktrees.map(worktreeDTO)
   }
 
-  func selectWorktree(projectID: UUID, worktreeID: UUID) {
-    guard let worktree = worktree(projectID: projectID, worktreeID: worktreeID) else { return }
-    store.send(.repositories(.selectWorktree(worktree.id)))
+  func selectWorktree(projectID: UUID, worktreeID: UUID, clientID: UUID) {
+    guard let repository = repository(for: projectID),
+      let worktree = worktree(projectID: projectID, worktreeID: worktreeID)
+    else { return }
+    // Per-client view change only; the Mac's global selection is untouched, so
+    // switching worktrees on one client never drags the Mac or other clients.
+    setViewedWorktree(worktree.id, repositoryID: repository.id, clientID: clientID)
+    pushWorkspace(projectID: projectID, clientID: clientID)
   }
 
   // MARK: - Workspace layout.
 
-  func getWorkspace(projectID: UUID) -> WorkspaceDTO? {
-    guard let repository = repository(for: projectID),
-      let worktree = activeWorktree(in: repository),
-      let state = terminalManager.stateIfExists(for: worktree.id)
-    else { return nil }
+  func getWorkspace(projectID: UUID, clientID: UUID) -> WorkspaceDTO? {
+    guard let worktree = viewedWorktree(projectID: projectID, clientID: clientID) else {
+      return nil
+    }
+    return workspaceDTO(projectID: projectID, worktree: worktree)
+  }
 
+  /// The worktree a client is currently viewing: its explicit per-client
+  /// selection when set, else the repository's default (global active worktree,
+  /// then primary, then first) so a first load — before any `selectWorktree` —
+  /// still shows something sensible.
+  func viewedWorktree(projectID: UUID, clientID: UUID) -> Worktree? {
+    guard let repository = repository(for: projectID) else { return nil }
+    if let worktreeID = clientViewedWorktree[clientID]?[repository.id],
+      let worktree = repository.worktrees[id: worktreeID]
+    {
+      return worktree
+    }
+    return activeWorktree(in: repository)
+      ?? repository.worktrees.first(where: Self.isPrimaryWorktree)
+      ?? repository.worktrees.first
+  }
+
+  /// Builds the workspace snapshot for a specific worktree. When the worktree
+  /// has no live terminal state (never opened / cold), returns an EMPTY tab
+  /// area — the client sees the selected worktree and can materialize it by
+  /// creating a terminal (`createTab`), rather than being force-fallen-back to
+  /// another worktree.
+  func workspaceDTO(projectID: UUID, worktree: Worktree) -> WorkspaceDTO {
     let areaID = Self.areaWireID(for: worktree.id)
     // Flatten every live surface across the worktree's tabs (tab order, then
     // split-tree leaf order) into one muxy tab per surface.
     var tabs: [TabDTO] = []
-    for tab in state.tabManager.tabs {
-      let surfaceIDs = state.surfaceIDs(inTab: tab.id)
-      for (index, surfaceID) in surfaceIDs.enumerated() {
-        let title = index == 0 ? tab.displayTitle : "\(tab.displayTitle) — split \(index + 1)"
-        tabs.append(
-          TabDTO(id: surfaceID, kind: .terminal, title: title, isPinned: false, paneID: surfaceID)
-        )
+    var activeTabID: UUID?
+    if let state = terminalManager.stateIfExists(for: worktree.id) {
+      for tab in state.tabManager.tabs {
+        let surfaceIDs = state.surfaceIDs(inTab: tab.id)
+        for (index, surfaceID) in surfaceIDs.enumerated() {
+          let title = index == 0 ? tab.displayTitle : "\(tab.displayTitle) — split \(index + 1)"
+          tabs.append(
+            TabDTO(id: surfaceID, kind: .terminal, title: title, isPinned: false, paneID: surfaceID)
+          )
+        }
       }
+      activeTabID = state.tabManager.selectedTabId.flatMap { state.activeSurfaceID(for: $0) }
     }
-    let activeTabID = state.tabManager.selectedTabId.flatMap { state.activeSurfaceID(for: $0) }
     let area = TabAreaDTO(
       id: areaID,
       projectPath: worktree.workingDirectory.path(percentEncoded: false),
@@ -347,18 +392,21 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
 
   // MARK: - Tabs / areas.
 
-  func createTab(projectID: UUID, areaID: UUID?, kind: TabKindDTO) -> TabDTO? {
+  func createTab(projectID: UUID, areaID: UUID?, kind: TabKindDTO, clientID: UUID) -> TabDTO? {
     // Supacode has no VCS / webview / browser tabs; only terminal tabs exist.
     guard kind == .terminal else { return nil }
-    guard let repository = repository(for: projectID),
-      let worktree = activeWorktree(in: repository),
-      let state = terminalManager.stateIfExists(for: worktree.id)
-    else { return nil }
-    // Direct `WorktreeTerminalState.createTab` — the remote path intentionally
-    // skips the setup-script bootstrap that first-open tabs run locally.
+    guard let worktree = viewedWorktree(projectID: projectID, clientID: clientID) else {
+      return nil
+    }
+    // Create-on-demand: `state(for:)` materializes a cold worktree (never opened
+    // on the Mac) — an explicit "new terminal" action legitimately spawns the
+    // surface, unlike mere navigation. The setup-script bootstrap stays skipped
+    // on the remote path (matches the prior remote createTab behavior).
+    let state = terminalManager.state(for: worktree)
     guard let tabID = state.createTab() else { return nil }
     guard let surfaceID = state.surfaceIDs(inTab: tabID).first else { return nil }
     let title = state.tabManager.tabs.first { $0.id == tabID }?.displayTitle ?? worktree.name
+    pushWorkspace(projectID: projectID, clientID: clientID)
     return TabDTO(id: surfaceID, kind: .terminal, title: title, isPinned: false, paneID: surfaceID)
   }
 
@@ -376,7 +424,9 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     _ = terminalManager.stateIfExists(for: worktreeID)?.focusSurface(id: tabID)
   }
 
-  func splitArea(projectID: UUID, areaID: UUID, direction: SplitDirectionDTO, position: SplitPositionDTO) {
+  func splitArea(
+    projectID: UUID, areaID: UUID, direction: SplitDirectionDTO, position: SplitPositionDTO
+  ) {
     guard let repository = repository(for: projectID),
       let worktree = activeWorktree(in: repository),
       let state = terminalManager.stateIfExists(for: worktree.id),
@@ -386,7 +436,8 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     // horizontal -> new pane to the right, vertical -> new pane below.
     // `position` (first/second) is ignored: Supacode always inserts the new
     // surface after the target (muxy "second"), which is the natural reading.
-    let ghosttyDirection: GhosttySplitAction.NewDirection = direction == .horizontal ? .right : .down
+    let ghosttyDirection: GhosttySplitAction.NewDirection =
+      direction == .horizontal ? .right : .down
     _ = state.performSplitAction(.newSplit(direction: ghosttyDirection), for: focusedSurfaceID)
   }
 

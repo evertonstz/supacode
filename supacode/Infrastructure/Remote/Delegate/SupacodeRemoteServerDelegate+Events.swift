@@ -74,16 +74,30 @@ extension SupacodeRemoteServerDelegate {
     }
   }
 
-  /// One workspace snapshot per repository whose active worktree has live
-  /// terminal state (Supacode has a single global selection, so this is
-  /// usually the selected repo plus any repo with a live primary worktree).
-  func workspaceSnapshots() -> [WorkspaceDTO] {
-    repositories.compactMap { getWorkspace(projectID: Self.wireID(for: $0.id)) }
+  /// Per-client workspace snapshots: each authenticated client's viewed
+  /// worktree for every repository. Each client browses worktrees
+  /// independently, so this is resolved per client rather than from the shared
+  /// selection. Reading each viewed worktree's live tab state here also arms the
+  /// observation tracking, so a tab change on any viewed worktree re-broadcasts.
+  func workspaceSnapshots() -> [(clientID: UUID, dto: WorkspaceDTO)] {
+    guard let server else { return [] }
+    var snapshots: [(clientID: UUID, dto: WorkspaceDTO)] = []
+    for clientID in server.authenticatedClientIDs() {
+      for repository in repositories {
+        if let dto = getWorkspace(projectID: Self.wireID(for: repository.id), clientID: clientID) {
+          snapshots.append((clientID, dto))
+        }
+      }
+    }
+    return snapshots
   }
 
   func broadcastWorkspaces() {
-    for dto in workspaceSnapshots() {
-      server?.broadcast(MuxyEvent(event: .workspaceChanged, data: .workspace(dto)))
+    for snapshot in workspaceSnapshots() {
+      server?.send(
+        MuxyEvent(event: .workspaceChanged, data: .workspace(snapshot.dto)),
+        to: snapshot.clientID
+      )
     }
   }
 
@@ -134,7 +148,8 @@ extension SupacodeRemoteServerDelegate {
         guard let state = terminalManager.stateIfExists(for: worktree.id),
           state.notifications.contains(where: { $0.id == notificationID })
         else { continue }
-        terminalManager.markNotificationRead(worktreeID: worktree.id, notificationID: notificationID)
+        terminalManager.markNotificationRead(
+          worktreeID: worktree.id, notificationID: notificationID)
         return
       }
     }
