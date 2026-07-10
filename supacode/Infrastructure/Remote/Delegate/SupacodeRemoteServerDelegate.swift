@@ -281,11 +281,29 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     // selection — each client browses independently.
     guard let worktree = viewedWorktree(projectID: projectID, clientID: clientID) else { return }
     setViewedWorktree(worktree.id, repositoryID: repository.id, clientID: clientID)
+    materializeIfPersisted(worktree)
     pushWorkspace(projectID: projectID, clientID: clientID)
   }
 
   func setViewedWorktree(_ worktreeID: Worktree.ID, repositoryID: Repository.ID, clientID: UUID) {
     clientViewedWorktree[clientID, default: [:]][repositoryID] = worktreeID
+  }
+
+  /// Restores a worktree that already has a persisted layout (tabs / zmx
+  /// sessions on disk from a prior run) but no live state yet — so a client
+  /// viewing it sees its saved tabs without the Mac having to select it first.
+  /// Only worktrees with a snapshot are materialized: a truly-new worktree (no
+  /// saved layout) stays empty until an explicit `createTab`, so this never
+  /// spawns a fresh shell on mere navigation.
+  func materializeIfPersisted(_ worktree: Worktree) {
+    guard terminalManager.stateIfExists(for: worktree.id) == nil,
+      terminalManager.loadLayoutSnapshot?(worktree.id) != nil
+    else { return }
+    let state = terminalManager.state(for: worktree)
+    // Defensive: only consume when the snapshot actually loaded, so we never
+    // fall into `ensureInitialTab`'s fresh-tab branch.
+    guard state.pendingLayoutSnapshot != nil else { return }
+    state.ensureInitialTab(focusing: false)
   }
 
   /// Sends one client the workspace snapshot for its currently-viewed worktree
@@ -325,6 +343,7 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     // Per-client view change only; the Mac's global selection is untouched, so
     // switching worktrees on one client never drags the Mac or other clients.
     setViewedWorktree(worktree.id, repositoryID: repository.id, clientID: clientID)
+    materializeIfPersisted(worktree)
     pushWorkspace(projectID: projectID, clientID: clientID)
   }
 
