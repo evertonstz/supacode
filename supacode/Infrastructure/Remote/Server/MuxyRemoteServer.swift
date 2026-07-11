@@ -2,6 +2,7 @@
 // swiftlint:disable identifier_name cyclomatic_complexity function_body_length
 // Verbatim port: `processRequest` mirrors upstream's single dispatch switch.
 
+import ConcurrencyExtras
 import Foundation
 import Network
 import SupacodeSettingsShared
@@ -94,11 +95,20 @@ public protocol MuxyRemoteServerDelegate: AnyObject {
 public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
   public static let defaultPort: UInt16 = 4865
   public static let bonjourServiceType: String = "_muxy._tcp"
+  /// Upper bound on a single inbound WebSocket frame (4 MiB). Client requests
+  /// (terminal input, file paths, extension payloads) are tiny; this caps the
+  /// allocation a peer can force in `MuxyCodec.decode`.
+  private static let maxInboundMessageSize = 4 * 1024 * 1024
 
   private let port: UInt16
   private var listener: NWListener?
   private var connections: [UUID: ClientConnection] = [:]
-  private var authenticatedClients: Set<UUID> = []
+  /// Authenticated client ids, behind a lock rather than the network `queue`,
+  /// so `authenticatedClientIDs()` / `isAuthenticated(_:)` can be read from the
+  /// main actor without a `queue.sync` that would block the main thread on any
+  /// in-flight network work. Matches the repo's `LockIsolated` precedent
+  /// (`AgentHookSocketServer`, `ZmxClient`).
+  private let authenticatedClients = LockIsolated<Set<UUID>>([])
   private var deviceIDByClient: [UUID: UUID] = [:]
   private let queue = DispatchQueue(label: "app.muxy.remoteServer")
   private var startCompletion: (@Sendable (Result<Void, Error>) -> Void)?
@@ -128,7 +138,7 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
         connection.cancel()
       }
       self.connections.removeAll()
-      self.authenticatedClients.removeAll()
+      self.authenticatedClients.withValue { $0.removeAll() }
       self.deviceIDByClient.removeAll()
 
       guard let listener = self.listener else {
@@ -145,7 +155,7 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
     guard let data = try? MuxyCodec.encode(.event(event)) else { return }
     queue.async { [weak self] in
       guard let self else { return }
-      for clientID in self.authenticatedClients {
+      for clientID in self.authenticatedClients.value {
         self.connections[clientID]?.send(data)
       }
     }
@@ -155,7 +165,7 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
     guard let data = try? MuxyCodec.encode(.event(event)) else { return }
     queue.async { [weak self] in
       guard let self,
-        self.authenticatedClients.contains(clientID)
+        self.authenticatedClients.value.contains(clientID)
       else { return }
       self.connections[clientID]?.send(data)
     }
@@ -164,7 +174,7 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
   /// The currently authenticated client ids, so the delegate can fan out
   /// per-client events (each client can be viewing a different worktree).
   public func authenticatedClientIDs() -> [UUID] {
-    queue.sync { Array(authenticatedClients) }
+    Array(authenticatedClients.value)
   }
 
   public func disconnect(clientID: UUID) {
@@ -195,6 +205,7 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
       params.allowLocalEndpointReuse = true
       let ws = NWProtocolWebSocket.Options()
       ws.autoReplyPing = true
+      ws.maximumMessageSize = Self.maxInboundMessageSize
       params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
       listener = try NWListener(using: params, on: endpointPort)
       listener?.service = NWListener.Service(name: nil, type: Self.bonjourServiceType)
@@ -249,9 +260,9 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
   }
 
   func removeConnection(_ id: UUID) {
+    authenticatedClients.withValue { _ = $0.remove(id) }
     queue.async { [weak self] in
       self?.connections.removeValue(forKey: id)
-      self?.authenticatedClients.remove(id)
       self?.deviceIDByClient.removeValue(forKey: id)
       logger.info("Client disconnected: \(id)")
     }
@@ -261,20 +272,18 @@ public nonisolated final class MuxyRemoteServer: @unchecked Sendable {
   }
 
   private func markAuthenticated(_ id: UUID, deviceID: UUID) {
+    authenticatedClients.withValue { $0.insert(id) }
     queue.async { [weak self] in
-      self?.authenticatedClients.insert(id)
       self?.deviceIDByClient[id] = deviceID
     }
   }
 
   func _testingMarkAuthenticated(_ id: UUID) {
-    queue.sync {
-      _ = authenticatedClients.insert(id)
-    }
+    authenticatedClients.withValue { $0.insert(id) }
   }
 
   private func isAuthenticated(_ id: UUID) -> Bool {
-    queue.sync { authenticatedClients.contains(id) }
+    authenticatedClients.value.contains(id)
   }
 
   func handleRequest(_ request: MuxyRequest, from clientID: UUID) {
