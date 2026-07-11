@@ -355,11 +355,19 @@ nonisolated struct RemoteVCSService: Sendable {
   }
 
   func switchBranch(repoPath: String, branch: String) async throws {
-    try await git(["switch", branch], repoPath: repoPath)
+    // Validate + pass after `--` so a remote-supplied name beginning with `-`
+    // (e.g. `--discard-changes`, `--orphan`) can never be parsed as a flag.
+    guard await isValidBranchName(repoPath: repoPath, branch: branch) else {
+      throw RemoteVCSError.invalidInput("Invalid branch name: \(branch)")
+    }
+    try await git(["switch", "--", branch], repoPath: repoPath)
   }
 
   func createBranch(repoPath: String, name: String) async throws {
-    try await git(["switch", "-c", name], repoPath: repoPath)
+    guard await isValidBranchName(repoPath: repoPath, branch: name) else {
+      throw RemoteVCSError.invalidInput("Invalid branch name: \(name)")
+    }
+    try await git(["switch", "-c", name, "--"], repoPath: repoPath)
   }
 
   // MARK: - Worktree checkout support.
