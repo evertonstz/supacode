@@ -21,6 +21,10 @@ final class PaneOwnershipStore {
   var onOwnershipChanged: ((UUID, PaneOwnerDTO) -> Void)?
 
   private init() {
+    // Reads `.shared` (rather than capturing `self`) on purpose: capturing this
+    // non-Sendable @MainActor instance across the detached task is a Swift 6
+    // concurrency error. Safe because the detached body runs after `shared` is
+    // assigned.
     Task.detached(priority: .utility) {
       guard let name = SCDynamicStoreCopyComputerName(nil, nil) as String?,
         !name.isEmpty

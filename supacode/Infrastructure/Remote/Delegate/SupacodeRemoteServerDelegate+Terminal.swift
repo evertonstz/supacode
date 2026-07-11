@@ -66,13 +66,9 @@ extension SupacodeRemoteServerDelegate {
 
   func releasePane(paneID: UUID, clientID: UUID) {
     guard PaneOwnershipStore.shared.isOwnedBy(clientID: clientID, paneID: paneID) else { return }
-    RemoteTerminalStreamer.shared.detach(paneID: paneID)
-    // Revert the surface to the Mac's base theme; `releaseToMac` also triggers
-    // the ownership callback which reverts, but keeping it here makes the
-    // release path self-contained.
-    revertClientTheme(paneID: paneID)
-    // The ownership-changed callback (init) also detaches on release; the
-    // explicit detach above just keeps this path self-contained.
+    // Single teardown path: `releaseToMac` flips ownership to `.mac`, and the
+    // ownership-changed callback (delegate `init`) detaches the PTY stream and
+    // reverts the surface theme. Doing it here too would double-fire both.
     PaneOwnershipStore.shared.releaseToMac(paneID: paneID)
   }
 
@@ -144,14 +140,9 @@ extension SupacodeRemoteServerDelegate {
   }
 
   func clientDisconnected(clientID: UUID) {
-    // Detach streaming AND revert theming for every pane the client owned
-    // BEFORE releasing: releaseAll's ownership callback also detaches / reverts
-    // per pane, but grabbing the list up front keeps teardown correct even if
-    // callbacks change.
-    for paneID in PaneOwnershipStore.shared.panes(ownedBy: clientID) {
-      RemoteTerminalStreamer.shared.detach(paneID: paneID)
-      revertClientTheme(paneID: paneID)
-    }
+    // Single teardown path: `releaseAll` flips every pane the client owned back
+    // to `.mac`, and the ownership-changed callback (delegate `init`) detaches
+    // the PTY stream and reverts theming per pane.
     PaneOwnershipStore.shared.releaseAll(clientID: clientID)
     ClientThemeStore.shared.clear(for: clientID)
     // Forget the client's per-client worktree view so a reconnect starts clean.
