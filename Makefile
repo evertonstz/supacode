@@ -46,7 +46,7 @@ TEST_RESULT_BUNDLE := build/supacode-tests.xcresult
 SELECT_DEVELOPER_DIR = DEVELOPER_DIR="$$(./scripts/select-developer-dir.sh)"; export DEVELOPER_DIR
 
 .DEFAULT_GOAL := help
-.PHONY: doctor preflight build-ghostty-xcframework build-zmx generate-project generate-project-sources inspect-dependencies warm-cache build-app run-app install-dev-build archive export-archive format lint check test bump-version bump-and-release log-stream
+.PHONY: doctor preflight build-ghostty-xcframework build-zmx generate-project generate-project-sources inspect-dependencies warm-cache build-app run-app install-dev-build archive export-archive build-local-dmg format lint check test bump-version bump-and-release log-stream
 
 ifdef CI
 TUIST_INSTALL_FLAGS := --force-resolved-versions
@@ -143,6 +143,28 @@ archive: $(TUIST_RELEASE_GENERATION_STAMP) # Archive Release build for distribut
 export-archive: # Export xarchive
 	$(SELECT_DEVELOPER_DIR); \
 	bash -o pipefail -c 'xcodebuild -exportArchive -archivePath build/supacode.xcarchive -exportPath build/export -exportOptionsPlist build/ExportOptions.plist 2>&1 | { mise exec -- xcbeautify --quiet --disable-logging || cat; }'
+
+# Optimized Release .dmg for LOCAL use only: ad-hoc signed (no Developer ID),
+# NOT notarized, hardened runtime off — runs on this Mac but will not pass
+# Gatekeeper if downloaded elsewhere. Replaces any prior build/Supacode.dmg.
+# Uses the development generation stamp (same as build-app) so the cached
+# ComposableArchitecture binary is reused; the release profile rebuilds CA from
+# source, which currently fails under the pinned toolchain.
+build-local-dmg: $(TUIST_DEVELOPMENT_GENERATION_STAMP) # Build an ad-hoc-signed Release DMG for local use (replaces build/Supacode.dmg)
+	@rm -rf build/supacode-local.xcarchive build/Supacode.dmg
+	mkdir -p build
+	$(SELECT_DEVELOPER_DIR); \
+	bash -o pipefail -c 'xcodebuild -workspace "$(PROJECT_WORKSPACE)" -scheme "$(APP_SCHEME)" -configuration Release -destination "generic/platform=macOS" -archivePath build/supacode-local.xcarchive archive CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO ENABLE_HARDENED_RUNTIME=NO OTHER_CODE_SIGN_FLAGS="" -skipMacroValidation $(XCODEBUILD_FLAGS) 2>&1 | { mise exec -- xcbeautify --quiet --disable-logging || cat; }'
+	@app="$$(find build/supacode-local.xcarchive/Products/Applications -maxdepth 1 -name '*.app' -print -quit)"; \
+	if [ -z "$$app" ]; then echo "build-local-dmg: no .app in archive" >&2; exit 1; fi; \
+	codesign --force --deep --sign - --preserve-metadata=entitlements "$$app"; \
+	codesign --verify --deep --strict "$$app"; \
+	stage="$$(mktemp -d)"; \
+	cp -R "$$app" "$$stage/"; \
+	ln -s /Applications "$$stage/Applications"; \
+	hdiutil create -volname "Supacode" -srcfolder "$$stage" -ov -format UDZO build/Supacode.dmg; \
+	rm -rf "$$stage"; \
+	echo "build-local-dmg: wrote $(CURRENT_MAKEFILE_DIR)/build/Supacode.dmg"
 
 test: $(TUIST_DEVELOPMENT_GENERATION_STAMP) # Run all tests
 	@$(SELECT_DEVELOPER_DIR); \
