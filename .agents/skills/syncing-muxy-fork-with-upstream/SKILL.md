@@ -1,6 +1,6 @@
 ---
 name: syncing-muxy-fork-with-upstream
-description: Sync this personal Supacode fork (the muxy remote-interface branch) with upstream supabitapp/supacode — fast-forward main, push it to the fork, rebase the feature branch, then port the remote layer back onto whatever upstream refactored. Use whenever the user asks to sync/update/rebase this branch with upstream, says they're "behind upstream" or "out of date", wants the latest upstream commits here, or asks for a local Release DMG of this fork. Also use when a rebase onto upstream has left the build broken with missing WorktreeTerminalManager / Ghostty symbols.
+description: Sync this personal Supacode fork (the muxy remote-interface branch) with upstream supabitapp/supacode — fast-forward main, push it to the fork, rebase the feature branch, then port the remote layer back onto whatever upstream refactored and verify it with the gateway tests and an ocr review loop. Use whenever the user asks to sync/update/rebase this branch with upstream, says they're "behind upstream" or "out of date", wants the latest upstream commits here, or asks for a local Release DMG of this fork. Also use when a rebase onto upstream has left the build broken with missing WorktreeTerminalManager / Ghostty symbols.
 ---
 
 # Syncing the muxy fork with upstream
@@ -92,28 +92,37 @@ The xcframework rebuild is slow. Skip it when the patch was already present.
 ## Step 4: build and port
 
 ```bash
-SUPACODE_SKIP_PREFLIGHT=1 make build-app
+make build-app
 ```
 
-`SUPACODE_SKIP_PREFLIGHT=1` is deliberate: upstream's `scripts/doctor.sh` hard-
-requires `fish` (for remote-shell quoting tests) and will otherwise block the
-build. Don't install software on the user's machine to get past it without
-asking. Run `mise install` if `tuist` is missing — that's just fetching pinned
-project tooling, not a system change.
+If preflight blocks the build, run `./scripts/doctor.sh` and read what it wants.
+`mise install` is always safe — it fetches pinned project tooling (`tuist` and
+friends), not a system change. Anything that installs software on the user's
+machine (`brew install …`) needs their say-so first; `SUPACODE_SKIP_PREFLIGHT=1`
+is the escape hatch to keep working in the meantime. `fish` and `tuist` are
+already installed, so preflight should pass as-is.
 
 Build, read the errors, fix, repeat. Errors arrive in waves — a clean Swift
 compile can still be hiding link-time symbol errors behind it.
 
 ### Where the breakage always is
 
-The fork's blast radius is small and stable. Everything under
-`supacode/Infrastructure/Remote/` is additive; the conflicts and the port live in
-the few files upstream also owns:
+The remote layer talks to the terminal through **`RemoteTerminalGateway`**
+(`Infrastructure/Remote/Terminal/`), which names operations after what a paired
+phone asks for. `WorktreeTerminalManager+RemoteGateway.swift` is the only
+adapter, so an upstream terminal refactor should break *that file and no other*.
+When it does, re-implement the conformance; don't widen the protocol. A new
+requirement on the protocol means the remote layer just grew a fresh dependency
+on terminal internals, which is exactly the drift the seam prevents.
+
+The rest of the blast radius is small and stable. Everything under
+`supacode/Infrastructure/Remote/` above the gateway is additive; the conflicts
+and the port live in the few files upstream also owns:
 
 | File | Why the fork touches it |
 |---|---|
 | `App/supacodeApp.swift` | starts the server in `applicationDidFinishLaunching` |
-| `Features/Terminal/BusinessLogic/WorktreeTerminalManager.swift` | surface/tab lookup + mutation entry points |
+| `Features/Terminal/BusinessLogic/WorktreeTerminalManager.swift` | gateway conformance lives here (via the adapter file) |
 | `Features/Terminal/Views/LayoutContentView.swift` | remote-owned pane placeholder overlay |
 | `Infrastructure/Ghostty/GhosttySurfaceView.swift` | `isRemotelyOwned` input/resize guards |
 | `Infrastructure/Ghostty/GhosttyRuntime.swift` | patched C API surface |
@@ -130,6 +139,13 @@ is the single highest-leverage habit for this port.
 Prefer routing through existing internal entry points (`handleCommand`,
 `sendLayout`) over reaching into state the way the old code did — that's what
 made the branch fragile across refactors in the first place.
+
+**Consider refactoring, not just patching.** If the port has you writing the same
+awkward adaptation in several places, or the gateway conformance starts reaching
+through three layers to answer one question, that is upstream telling you the
+seam is in the wrong place. Moving it is usually cheaper than carrying the
+adaptation through every future sync. Say so explicitly and let the user decide
+rather than quietly accumulating scar tissue.
 
 Add new manager API only when the remote layer genuinely can't use an existing
 path, and say why in a comment. The real example: the delegate must answer
@@ -150,26 +166,59 @@ that reads an `@Observable` store, put it in its own small leaf view so an updat
 doesn't invalidate the enclosing pane's tab strip (see the repo's sidebar
 invalidation rule in `AGENTS.md`).
 
-## Step 5: verify and commit
+## Step 5: verify
+
+A green build proves almost nothing here — it only means no symbol went missing.
+The things that actually break during a port compile fine: an inverted split
+direction, a fabricated tab id, a cold worktree treated as live, a re-attached
+overlay that never renders. Run the real checks.
 
 ```bash
-SUPACODE_SKIP_PREFLIGHT=1 make lint
-git stash pop            # restore supacode.json if you stashed it
+make lint
+make test
 ```
+
+`RemoteTerminalGatewayContractTests` is the regression net for the port. It
+drives a fake gateway, so it runs without a Ghostty runtime and pins the
+translation that drifts: wire tabs are surfaces, a refused creation is nil rather
+than a fabricated tab, a cold worktree yields an empty area and no notifications,
+and muxy's horizontal/vertical don't invert. **If you change what a gateway
+method means, update these tests in the same commit** — they are the only thing
+standing between a subtle port bug and a shipped DMG.
+
+`FileExplorerFeatureTests` has two failures that come from upstream and are
+unrelated to this fork (it never touches `FileExplorer`). Confirm any failure is
+pre-existing before spending time on it, and don't claim a clean run when it
+isn't.
+
+Then loop `ocr` until it comes back clean **for your changes**:
+
+```bash
+ocr review --exclude 'ThirdParty/**,supacode.json' --audience agent
+```
+
+The exclusions matter: the patched submodule and the local `supacode.json` are
+not your change and will otherwise soak up review budget (`ThirdParty/ghostty`
+also warns as a directory). Fix what it reports, re-run, repeat until zero
+findings. Use `ocr session show <id>` to confirm a clean result is real —
+`N selected = N completed + 0 failed` — rather than files having been skipped.
+
+## Step 6: commit
 
 Commit the port as its own commit, separate from the rebase. Explain *why* each
 non-obvious mapping is what it is — that commit message is what makes the next
 sync tractable. Stage explicit paths; never `git add .` (the dirty
 `supacode.json` and the patched submodule must stay out).
 
-Be honest in the summary about what was **not** verified: `make test` needs
-`fish`, and none of the remote paths get exercised without an actual paired
-phone. A green build is not a working remote interface.
+Be honest about what was **not** verified. The gateway tests cover translation,
+not the adapter's real behavior against the live terminal stack, and no remote
+path is exercised without an actual paired phone. Say that plainly instead of
+implying a green suite means a working remote interface.
 
-## Step 6 (only when asked): local DMG
+## Step 7 (only when asked): local DMG
 
 ```bash
-SUPACODE_SKIP_PREFLIGHT=1 make build-local-dmg
+make build-local-dmg
 ```
 
 Writes `build/Supacode.dmg`, ad-hoc signed and **not** notarized. Tell the user
@@ -189,5 +238,10 @@ xattr -dr com.apple.quarantine /Applications/supacode.app
   the broken state.
 - Don't report success off a partial build. Check the exit code and grep the full
   log for `error:` / `❌`; xcodebuild output is long and failures scroll past.
+- Don't grep test logs for `failed` alone — many test *names* contain the word
+  (`failedCloneShowsFooter…`). Match `Test case '.*' failed on` instead, or you
+  will invent failures that don't exist.
+- Don't treat a compiling port as a verified one. The compiler cannot see an
+  inverted split direction or an overlay that stopped rendering.
 - Don't promise a DMG before the port compiles. Say so early instead of
   discovering it 20 minutes into a Release archive.
