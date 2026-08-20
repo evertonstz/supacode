@@ -186,8 +186,8 @@ extension SupacodeRemoteServerDelegate {
   func anyLiveRuntime() -> GhosttyRuntime? {
     for repository in repositories {
       for worktree in repository.worktrees {
-        guard terminalManager.hostIfExists(for: worktree.id) != nil else { continue }
-        for surfaceID in terminalManager.surfaceIDs(forWorktreeID: worktree.id) {
+        guard terminalManager.hasLiveTerminal(worktreeID: worktree.id) else { continue }
+        for surfaceID in terminalManager.surfaceIDs(worktreeID: worktree.id) {
           if let view = RemoteSurfaceLocator.surfaceView(for: surfaceID) {
             return view.ghosttyRuntime
           }

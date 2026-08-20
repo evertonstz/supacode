@@ -117,10 +117,9 @@ extension SupacodeRemoteServerDelegate {
     for repository in repositories {
       let projectID = Self.wireID(for: repository.id)
       for worktree in repository.worktrees {
-        guard let host = terminalManager.hostIfExists(for: worktree.id) else { continue }
         let worktreeID = Self.wireID(for: worktree.id)
         let areaID = Self.areaWireID(for: worktree.id)
-        for notification in host.notifications {
+        for notification in terminalManager.notifications(worktreeID: worktree.id) {
           notifications.append(
             NotificationDTO(
               id: notification.id,
@@ -145,8 +144,8 @@ extension SupacodeRemoteServerDelegate {
   func markNotificationRead(_ notificationID: UUID) {
     for repository in repositories {
       for worktree in repository.worktrees {
-        guard let host = terminalManager.hostIfExists(for: worktree.id),
-          host.notifications.contains(where: { $0.id == notificationID })
+        guard terminalManager.notifications(worktreeID: worktree.id)
+          .contains(where: { $0.id == notificationID })
         else { continue }
         terminalManager.markNotificationRead(
           worktreeID: worktree.id, notificationID: notificationID)
