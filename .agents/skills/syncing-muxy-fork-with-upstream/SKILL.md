@@ -191,16 +191,43 @@ unrelated to this fork (it never touches `FileExplorer`). Confirm any failure is
 pre-existing before spending time on it, and don't claim a clean run when it
 isn't.
 
-Then loop `ocr` until it comes back clean **for your changes**:
+Then loop `ocr` until it comes back clean **for your changes**. Review the
+commit range you created, not the working tree:
 
 ```bash
-ocr review --exclude 'ThirdParty/**,supacode.json' --audience agent
+# <base> = the branch tip you rebased, i.e. the commit before your first new one
+ocr review --from <base> --to HEAD \
+  --exclude 'ThirdParty/**,supacode.json' --audience agent \
+  --background "Personal fork carrying a muxy remote interface (WebSocket server
+letting a paired phone drive terminals). These commits rebase onto upstream and
+port the remote layer onto upstream's new terminal model. Focus on whether the
+port preserves the original remote behavior: tab/surface identity on the wire,
+cold-vs-live worktree handling, split direction mapping, hibernated tabs, and the
+re-attached remote-ownership pane overlay."
 ```
 
-The exclusions matter: the patched submodule and the local `supacode.json` are
-not your change and will otherwise soak up review budget (`ThirdParty/ghostty`
-also warns as a directory). Fix what it reports, re-run, repeat until zero
-findings. Use `ocr session show <id>` to confirm a clean result is real —
+Three things this line gets right, each learned by getting it wrong:
+
+**Use `--from/--to`, not a bare `ocr review`.** The bare form reviews only
+uncommitted working-tree changes. If you have already committed the port — and
+you should, it is its own commit — it reviews *nothing you just did*. A bare run
+that came back "0 findings" and a ranged run over the same work that found a
+high-severity bug is the difference between these two invocations.
+
+**Don't use `--from main`.** That re-reviews the fork's whole ~4000-line history
+every sync. Scope to the commits this sync produced.
+
+**Always pass `--background`.** Without the #786 port context the reviewer reads
+the diff as ordinary refactoring and stays quiet; with it, it knows to ask
+whether behavior survived the port, which is the only question that matters here.
+
+The exclusions matter too: the patched submodule and the local `supacode.json`
+are not your change and will otherwise soak up review budget (`ThirdParty/ghostty`
+also warns as a directory). Note `ocr` skips `supacodeTests/` by default, so it
+will never review your new tests — that is what `make test` is for.
+
+Fix what it reports, re-run the same range, repeat until zero findings. Use
+`ocr session show <id>` to confirm a clean result is real —
 `N selected = N completed + 0 failed` — rather than files having been skipped.
 
 ## Step 6: commit
