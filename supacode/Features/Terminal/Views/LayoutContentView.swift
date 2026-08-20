@@ -383,7 +383,7 @@ struct PaneStripView: View {
           // worktree) gets an explicit placeholder, never a silent blank.
           let epoch = store.renderEpoch
           if runtime.renderer(for: contentID) != nil {
-            ContentHostView(contentID: contentID, runtime: runtime, epoch: epoch)
+            RemoteOwnableContentView(contentID: contentID, runtime: runtime, epoch: epoch)
               .overlay {
                 if isDimmed, let fill = unfocusedOverlay.fill, unfocusedOverlay.opacity > 0 {
                   fill
@@ -766,6 +766,43 @@ private struct PaneSpanDropPreview: View {
 
 /// Hosts a content's renderer view, resolved from the runtime and swapped when
 /// the content hibernates or wakes.
+/// Gates a pane's content on remote ownership: while a paired device drives the
+/// pane the Mac's renderer is hidden and non-interactive behind the placeholder,
+/// which offers taking control back. Reading the `@Observable`
+/// `PaneOwnershipStore` in this leaf keeps an ownership flip from invalidating
+/// the enclosing pane's tab strip.
+private struct RemoteOwnableContentView: View {
+  let contentID: ContentID
+  let runtime: ContentRuntime
+  let epoch: UInt64
+
+  /// The paired remote device owning this pane, or nil when Mac-owned. Panes are
+  /// keyed on the wire by surface UUID, which is the content id since #786.
+  private var remoteOwnerName: String? {
+    if case .remote(_, let name) = PaneOwnershipStore.shared.owner(for: contentID.rawValue) {
+      return name
+    }
+    return nil
+  }
+
+  var body: some View {
+    ContentHostView(contentID: contentID, runtime: runtime, epoch: epoch)
+      .opacity(remoteOwnerName == nil ? 1 : 0)
+      .allowsHitTesting(remoteOwnerName == nil)
+      .overlay {
+        if let name = remoteOwnerName {
+          RemoteControlledPlaceholderView(deviceName: name) {
+            PaneOwnershipStore.shared.releaseToMac(paneID: contentID.rawValue)
+            // Reflow the PTY back to the Mac's bounds: the resize guard no-ops
+            // while remote-owned, so it is stuck at the phone's dimensions.
+            (runtime.renderer(for: contentID) as? GhosttySurfaceView)?
+              .remoteOwnershipDidChange()
+          }
+        }
+      }
+  }
+}
+
 private struct ContentHostView: NSViewRepresentable {
   let contentID: ContentID
   let runtime: ContentRuntime

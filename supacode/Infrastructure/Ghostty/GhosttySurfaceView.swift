@@ -1087,8 +1087,9 @@ final class GhosttySurfaceView: NSView, Identifiable {
   /// stuck at the phone's dimensions until we force a fresh resize here. Also
   /// re-syncs focus so a released pane stops reporting itself focused.
   func remoteOwnershipDidChange() {
-    // Defeat the `lastBackingSize` short-circuit so the next resize actually runs.
-    lastBackingSize = .zero
+    // Defeat the `ResizePolicy.skipUnchanged` short-circuit so the next resize
+    // actually runs (#786 renamed the remembered size to `lastAppliedBackingSize`).
+    lastAppliedBackingSize = .zero
     notifySizeChanged()
     needsLayout = true
     if !isRemotelyOwned, window?.firstResponder !== self {

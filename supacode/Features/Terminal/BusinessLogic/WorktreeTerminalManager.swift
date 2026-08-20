@@ -1744,12 +1744,26 @@ final class WorktreeTerminalManager {
 
   /// The worktree that currently hosts this surface, with its live view.
   func surfaceView(id surfaceID: UUID) -> (worktreeID: Worktree.ID, view: GhosttySurfaceView)? {
-    for (worktreeID, state) in states {
-      if let view = state.surfaceView(id: surfaceID) {
+    for (worktreeID, host) in hosts {
+      if let view = host.liveSurface(surfaceID) {
         return (worktreeID, view)
       }
     }
     return nil
+  }
+
+  /// Creates a tab and returns its surface id, or nil when the layout refused.
+  ///
+  /// The remote layer answers `createTab` synchronously with the new tab's wire
+  /// id, so it cannot go through `.createTab`'s `Task` hop. Minting the id here
+  /// is what makes the answer possible: creation keeps the documented
+  /// initial-surface-equals-tab-id invariant, so the minted id IS the surface id.
+  func createTabForRemote(in worktree: Worktree, focusing: Bool = true) -> UUID? {
+    let mintedID = UUID()
+    createTabAsync(in: worktree, runSetupScriptIfNew: false, tabID: mintedID, focusing: focusing)
+    let created = layoutState(for: worktree.id)?.layout
+      .tab(containingContent: ContentID(rawValue: mintedID)) != nil
+    return created ? mintedID : nil
   }
 
   func isBlockingScriptRunning(kind: BlockingScriptKind, for worktreeID: Worktree.ID) -> Bool {

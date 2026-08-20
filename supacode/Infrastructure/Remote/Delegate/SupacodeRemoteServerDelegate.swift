@@ -141,7 +141,7 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
       return selected
     }
     if let primary = repository.worktrees.first(where: Self.isPrimaryWorktree),
-      terminalManager.stateIfExists(for: primary.id) != nil
+      terminalManager.hostIfExists(for: primary.id) != nil
     {
       return primary
     }
@@ -296,14 +296,14 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
   /// saved layout) stays empty until an explicit `createTab`, so this never
   /// spawns a fresh shell on mere navigation.
   func materializeIfPersisted(_ worktree: Worktree) {
-    guard terminalManager.stateIfExists(for: worktree.id) == nil,
-      terminalManager.loadLayoutSnapshot?(worktree.id) != nil
+    // Persisted layouts are all hydrated into the store at launch, so a cold
+    // worktree with saved tabs already has a non-empty layout but no host. A
+    // truly-new worktree has no panes, so navigation alone never spawns a shell.
+    guard terminalManager.hostIfExists(for: worktree.id) == nil,
+      terminalManager.layoutState(for: worktree.id)?.layout.panes.isEmpty == false
     else { return }
-    let state = terminalManager.state(for: worktree)
-    // Defensive: only consume when the snapshot actually loaded, so we never
-    // fall into `ensureInitialTab`'s fresh-tab branch.
-    guard state.pendingLayoutSnapshot != nil else { return }
-    state.ensureInitialTab(focusing: false)
+    // Building the host attaches the hydrated layout and wakes its surfaces.
+    _ = terminalManager.host(for: worktree)
   }
 
   /// Sends one client the workspace snapshot for its currently-viewed worktree
@@ -383,17 +383,25 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     // split-tree leaf order) into one muxy tab per surface.
     var tabs: [TabDTO] = []
     var activeTabID: UUID?
-    if let state = terminalManager.stateIfExists(for: worktree.id) {
-      for tab in state.tabManager.tabs {
-        let surfaceIDs = state.surfaceIDs(inTab: tab.id)
-        for (index, surfaceID) in surfaceIDs.enumerated() {
-          let title = index == 0 ? tab.displayTitle : "\(tab.displayTitle) — split \(index + 1)"
+    if let layout = terminalManager.layoutState(for: worktree.id)?.layout {
+      // One content per tab since #786, so a Supacode tab maps 1:1 onto a muxy
+      // tab; splits are panes and flatten into the same list in pane order.
+      for pane in layout.panes {
+        for tab in pane.tabs {
+          let surfaceID = tab.content.id.rawValue
           tabs.append(
-            TabDTO(id: surfaceID, kind: .terminal, title: title, isPinned: false, paneID: surfaceID)
+            TabDTO(
+              id: surfaceID,
+              kind: .terminal,
+              title: tab.customTitle ?? tab.title,
+              isPinned: false,
+              paneID: surfaceID
+            )
           )
         }
       }
-      activeTabID = state.tabManager.selectedTabId.flatMap { state.activeSurfaceID(for: $0) }
+      activeTabID = layout.focusedPaneID
+        .flatMap { layout.panes[id: $0]?.selectedTab?.content.id.rawValue }
     }
     let area = TabAreaDTO(
       id: areaID,
@@ -417,14 +425,15 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     guard let worktree = viewedWorktree(projectID: projectID, clientID: clientID) else {
       return nil
     }
-    // Create-on-demand: `state(for:)` materializes a cold worktree (never opened
+    // Create-on-demand: `host(for:)` materializes a cold worktree (never opened
     // on the Mac) — an explicit "new terminal" action legitimately spawns the
     // surface, unlike mere navigation. The setup-script bootstrap stays skipped
     // on the remote path (matches the prior remote createTab behavior).
-    let state = terminalManager.state(for: worktree)
-    guard let tabID = state.createTab() else { return nil }
-    guard let surfaceID = state.surfaceIDs(inTab: tabID).first else { return nil }
-    let title = state.tabManager.tabs.first { $0.id == tabID }?.displayTitle ?? worktree.name
+    _ = terminalManager.host(for: worktree)
+    guard let surfaceID = terminalManager.createTabForRemote(in: worktree) else { return nil }
+    let created = terminalManager.layoutState(for: worktree.id)?.layout
+      .tab(containingContent: ContentID(rawValue: surfaceID))?.tab
+    let title = created.flatMap { $0.customTitle ?? $0.title } ?? worktree.name
     pushWorkspace(projectID: projectID, clientID: clientID)
     return TabDTO(id: surfaceID, kind: .terminal, title: title, isPinned: false, paneID: surfaceID)
   }
@@ -433,14 +442,19 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     // Wire tab id == surface UUID: closing the muxy tab closes that surface
     // (the Supacode tab itself closes when its last surface goes).
     guard let (worktreeID, _) = terminalManager.surfaceView(id: tabID) else { return }
-    _ = terminalManager.stateIfExists(for: worktreeID)?.closeSurface(id: tabID)
+    terminalManager.sendLayout(
+      worktreeID, .contentRequestedClose(content: ContentID(rawValue: tabID), scope: .tab))
   }
 
   func selectTab(projectID: UUID, areaID: UUID, tabID: UUID) {
     // Approximation: selecting a muxy tab focuses the corresponding surface
     // (which also selects its owning Supacode tab).
-    guard let (worktreeID, _) = terminalManager.surfaceView(id: tabID) else { return }
-    _ = terminalManager.stateIfExists(for: worktreeID)?.focusSurface(id: tabID)
+    guard let (worktreeID, view) = terminalManager.surfaceView(id: tabID),
+      let owningTab = terminalManager.tabID(forWorktreeID: worktreeID, surfaceID: tabID)
+    else { return }
+    terminalManager.sendLayout(worktreeID, .wakeTab(id: owningTab))
+    terminalManager.sendLayout(worktreeID, .selectTab(id: owningTab))
+    view.requestFocus()
   }
 
   func splitArea(
@@ -448,16 +462,22 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
   ) {
     guard let repository = repository(for: projectID),
       let worktree = activeWorktree(in: repository),
-      let state = terminalManager.stateIfExists(for: worktree.id),
-      let selectedTabID = state.tabManager.selectedTabId,
-      let focusedSurfaceID = state.activeSurfaceID(for: selectedTabID)
+      let layout = terminalManager.layoutState(for: worktree.id)?.layout,
+      let focusedPaneID = layout.focusedPaneID ?? layout.panes.first?.id,
+      let selectedTab = layout.panes[id: focusedPaneID]?.selectedTab
     else { return }
     // horizontal -> new pane to the right, vertical -> new pane below.
     // `position` (first/second) is ignored: Supacode always inserts the new
     // surface after the target (muxy "second"), which is the natural reading.
-    let ghosttyDirection: GhosttySplitAction.NewDirection =
-      direction == .horizontal ? .right : .down
-    _ = state.performSplitAction(.newSplit(direction: ghosttyDirection), for: focusedSurfaceID)
+    terminalManager.handleCommand(
+      .splitSurface(
+        worktree,
+        tabID: selectedTab.id,
+        surfaceID: selectedTab.content.id.rawValue,
+        direction: direction == .horizontal ? .horizontal : .vertical,
+        input: nil
+      )
+    )
   }
 
   func closeArea(projectID: UUID, areaID: UUID) {
@@ -470,9 +490,9 @@ final class SupacodeRemoteServerDelegate: MuxyRemoteServerDelegate {
     // surface of the selected tab.
     guard let repository = repository(for: projectID),
       let worktree = activeWorktree(in: repository),
-      let state = terminalManager.stateIfExists(for: worktree.id)
+      let host = terminalManager.hostIfExists(for: worktree.id)
     else { return }
-    state.focusSelectedTab()
+    host.focusSelectedTab()
   }
 
   // MARK: - Misc.
