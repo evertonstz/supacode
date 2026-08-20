@@ -1,4 +1,5 @@
 import Foundation
+import IdentifiedCollections
 import Testing
 
 @testable import supacode
@@ -19,6 +20,11 @@ import Testing
 @MainActor
 final class FakeRemoteTerminalGateway: RemoteTerminalGateway {
   var liveWorktreeIDs: Set<Worktree.ID> = []
+  /// Surfaces the layout knows about but that have no live renderer. Modelling
+  /// hibernation matters: the first version of this fake ignored it, and a port
+  /// that resolved surfaces by live view rather than identity shipped a silent
+  /// no-op on close and an unreachable wake path for exactly these tabs.
+  var hibernatedSurfaceIDs: Set<UUID> = []
   var workspaces: [Worktree.ID: RemoteWorkspaceTabs] = [:]
   var surfaceIDsByWorktree: [Worktree.ID: [UUID]] = [:]
   var notificationsByWorktree: [Worktree.ID: [WorktreeTerminalNotification]] = [:]
@@ -32,6 +38,7 @@ final class FakeRemoteTerminalGateway: RemoteTerminalGateway {
   private(set) var focusedSelectedTabWorktreeIDs: [Worktree.ID] = []
   private(set) var splits: [(worktreeID: Worktree.ID, direction: SplitDirection)] = []
   private(set) var readNotifications: [(worktreeID: Worktree.ID, notificationID: UUID)] = []
+  private(set) var wokenSurfaceIDs: [UUID] = []
 
   func hasLiveTerminal(worktreeID: Worktree.ID) -> Bool {
     liveWorktreeIDs.contains(worktreeID)
@@ -56,6 +63,9 @@ final class FakeRemoteTerminalGateway: RemoteTerminalGateway {
 
   func focusSurface(id surfaceID: UUID) {
     focusedSurfaceIDs.append(surfaceID)
+    if hibernatedSurfaceIDs.contains(surfaceID) {
+      wokenSurfaceIDs.append(surfaceID)
+    }
   }
 
   func focusSelectedTab(worktreeID: Worktree.ID) {
@@ -165,6 +175,57 @@ struct RemoteTerminalGatewayContractTests {
     #expect(gateway.focusedSurfaceIDs == [surfaceID])
   }
 
+  // MARK: - Hibernation.
+  //
+  // Clients enumerate hibernated tabs (`workspaceTabs` reads the layout, which
+  // keeps dormant tabs), so every id-addressed operation has to survive the
+  // renderer being absent. Resolving surfaces by live view instead of identity
+  // makes close a silent no-op and makes the wake path unreachable for exactly
+  // the tabs it exists to wake.
+
+  /// A hibernated tab is still listed to the client, so it must still be
+  /// closable — the operation addresses a tab, not a renderer.
+  @Test func hibernatedSurfacesRemainCloseable() {
+    let gateway = FakeRemoteTerminalGateway()
+    let surfaceID = UUID()
+    gateway.hibernatedSurfaceIDs = [surfaceID]
+
+    gateway.closeSurface(id: surfaceID)
+    #expect(gateway.closedSurfaceIDs == [surfaceID])
+  }
+
+  /// Focusing a hibernated tab must wake it rather than no-op; waking is the
+  /// entire reason the remote focus path exists for dormant tabs.
+  @Test func focusingAHibernatedSurfaceWakesIt() {
+    let gateway = FakeRemoteTerminalGateway()
+    let surfaceID = UUID()
+    gateway.hibernatedSurfaceIDs = [surfaceID]
+
+    gateway.focusSurface(id: surfaceID)
+    #expect(gateway.focusedSurfaceIDs == [surfaceID])
+    #expect(gateway.wokenSurfaceIDs == [surfaceID])
+  }
+
+  /// Hibernated tabs stay in the workspace snapshot. If they were filtered out,
+  /// the phone would lose tabs whenever the Mac hibernated them.
+  @Test func hibernatedSurfacesStillAppearInTheWorkspace() {
+    let gateway = FakeRemoteTerminalGateway()
+    let worktree = Self.makeWorktree()
+    let live = UUID()
+    let dormant = UUID()
+    gateway.hibernatedSurfaceIDs = [dormant]
+    gateway.workspaces[worktree.id] = RemoteWorkspaceTabs(
+      tabs: [
+        RemoteTabSummary(surfaceID: live, title: "wt-remote 1"),
+        RemoteTabSummary(surfaceID: dormant, title: "wt-remote 2"),
+      ],
+      activeSurfaceID: live
+    )
+
+    let workspace = gateway.workspaceTabs(worktreeID: worktree.id)
+    #expect(workspace.tabs.map(\.surfaceID) == [live, dormant])
+  }
+
   // MARK: - Splits.
 
   /// muxy horizontal means "new pane to the right" and vertical means "below",
@@ -209,6 +270,44 @@ struct RemoteTerminalGatewayContractTests {
   }
 
   // MARK: - Liveness.
+
+  /// The real resolution the gateway performs, on a real `PaneLayout`.
+  ///
+  /// The fake above can only prove the delegate calls the right method; this
+  /// proves the lookup underneath is identity-based. `PaneLayout` is a value
+  /// type, so this needs no Ghostty runtime — and it is the assertion that would
+  /// have caught resolving surfaces by live view: the layout keeps hibernated
+  /// tabs, and `tab(containingContent:)` finds them regardless of any renderer.
+  @Test func layoutResolvesSurfacesByIdentityNotByRenderer() {
+    let contentID = ContentID(rawValue: UUID())
+    let tabID = TabID(rawValue: contentID.rawValue)
+    let paneID = PaneID()
+    let layout = PaneLayout(
+      tree: SplitTree(view: paneID),
+      panes: [
+        Pane(
+          id: paneID,
+          tabs: [
+            TabItem(
+              id: tabID,
+              title: "One",
+              content: ContentSnapshot(
+                id: contentID,
+                state: .terminal(TerminalContentState(workingDirectory: nil))
+              )
+            )
+          ],
+          selectedTabID: tabID
+        )
+      ],
+      focusedPaneID: paneID
+    )
+
+    // No renderer exists anywhere in this test, so a live-view lookup would find
+    // nothing; identity resolution still locates the tab and its content.
+    #expect(layout.tab(containingContent: contentID)?.tab.id == tabID)
+    #expect(layout.allContentIDs.contains(contentID))
+  }
 
   /// `hasLiveTerminal` gates worktree selection and runtime lookup. Reporting a
   /// cold worktree as live would make the delegate act on a worktree with no

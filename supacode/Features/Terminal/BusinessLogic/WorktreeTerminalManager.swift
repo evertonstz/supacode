@@ -1742,7 +1742,21 @@ final class WorktreeTerminalManager {
     layoutState(for: worktreeID)?.layout.allContentIDs.map(\.rawValue) ?? []
   }
 
-  /// The worktree that currently hosts this surface, with its live view.
+  /// The worktree whose layout contains this surface, live or hibernated.
+  ///
+  /// Identity, not liveness: a hibernated tab still belongs to its worktree, and
+  /// callers that only need to address it (close it, route a layout action, wake
+  /// it) must not be defeated by the renderer being absent. Use
+  /// `surfaceView(id:)` when you actually need the view.
+  func worktreeID(hostingSurface surfaceID: UUID) -> Worktree.ID? {
+    for (worktreeID, host) in hosts where host.isKnownSurface(surfaceID) {
+      return worktreeID
+    }
+    return nil
+  }
+
+  /// The worktree that hosts this surface, with its live view. Nil for a
+  /// hibernated tab, which has no renderer to hand back.
   func surfaceView(id surfaceID: UUID) -> (worktreeID: Worktree.ID, view: GhosttySurfaceView)? {
     for (worktreeID, host) in hosts {
       if let view = host.liveSurface(surfaceID) {

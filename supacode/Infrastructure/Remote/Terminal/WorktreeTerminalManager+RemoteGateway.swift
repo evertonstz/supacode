@@ -59,18 +59,24 @@ extension WorktreeTerminalManager: RemoteTerminalGateway {
   }
 
   func closeSurface(id surfaceID: UUID) {
-    guard let (worktreeID, _) = surfaceView(id: surfaceID) else { return }
+    // Resolved by identity: clients enumerate hibernated tabs too, so closing
+    // one must work without a live renderer.
+    guard let worktreeID = worktreeID(hostingSurface: surfaceID) else { return }
     sendLayout(
       worktreeID, .contentRequestedClose(content: ContentID(rawValue: surfaceID), scope: .tab))
   }
 
   func focusSurface(id surfaceID: UUID) {
-    guard let (worktreeID, view) = surfaceView(id: surfaceID),
+    // Also by identity, and for a sharper reason: waking a hibernated tab is the
+    // whole point of `.wakeTab`, so gating on a live view would make this
+    // unreachable for exactly the tabs that need it. The view may not exist yet;
+    // focus whatever the wake produced.
+    guard let worktreeID = worktreeID(hostingSurface: surfaceID),
       let owningTab = tabID(forWorktreeID: worktreeID, surfaceID: surfaceID)
     else { return }
     sendLayout(worktreeID, .wakeTab(id: owningTab))
     sendLayout(worktreeID, .selectTab(id: owningTab))
-    view.requestFocus()
+    hostIfExists(for: worktreeID)?.liveSurface(surfaceID)?.requestFocus()
   }
 
   func focusSelectedTab(worktreeID: Worktree.ID) {

@@ -24,9 +24,12 @@ enum RemoteSurfaceLocator {
     return manager.surfaceView(id: paneID)?.view
   }
 
-  /// The worktree whose terminal state contains `paneID`, or nil when no
-  /// tracked worktree hosts that pane.
+  /// The worktree whose layout contains `paneID`, or nil when no tracked
+  /// worktree hosts that pane.
+  ///
+  /// Resolved by identity, so a hibernated tab still reports its worktree: this
+  /// answers "where does this pane belong", not "is it rendering right now".
   static func worktreeID(for paneID: UUID) -> Worktree.ID? {
-    manager?.surfaceView(id: paneID)?.worktreeID
+    manager?.worktreeID(hostingSurface: paneID)
   }
 }
