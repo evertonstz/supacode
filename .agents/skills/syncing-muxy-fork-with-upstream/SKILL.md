@@ -149,6 +149,30 @@ that truly need a view: streaming, input, theming. Collapsing the two is an easy
 port mistake that compiles cleanly and then makes close a silent no-op and the
 wake path unreachable for exactly the dormant tabs it exists to serve.
 
+**When upstream moves state, a compiling read is the dangerous case.** The
+nastiest port bugs are not deleted symbols — those stop the build. They are
+fields that still exist and still typecheck but no longer *mean* what they meant.
+Upstream #826 moved a terminal's live title off the layout onto the content's
+observable chrome (`TabChrome.reportedTitle`), committing it back to the layout
+only at teardown; `TabItem.title` quietly became "the tab's creation-time name".
+The gateway's `tab.customTitle ?? tab.title` compiled untouched and shipped stale
+titles to the phone.
+
+The tell is a new resolver appearing upstream next to the field you read: when
+something like `TabTitle.resolved(for:runtime:)` shows up and the Mac's own views
+switch to it, **the raw field is now an input to a decision, not the answer.**
+Call the resolver the views call. So after a rebase, grep the fields the remote
+layer reads against upstream's diff and ask what each one means *now*, rather
+than only fixing what the compiler flagged.
+
+**Reading the right source is also what keeps the phone updating.** The
+delegate's broadcast is a `withObservationTracking` over `workspaceTabs`, so the
+snapshot's reads *are* the subscription. Reading a plain layout field instead of
+the `@Observable` chrome broke the value and the push in one stroke: nothing
+observable changed on a rename, so no re-broadcast ever fired. When a snapshot
+method stops updating clients, suspect that it stopped reading observable state
+before suspecting the socket.
+
 **Consider refactoring, not just patching.** If the port has you writing the same
 awkward adaptation in several places, or the gateway conformance starts reaching
 through three layers to answer one question, that is upstream telling you the
@@ -256,6 +280,33 @@ is the whole argument for the loop: this port's failure mode is code that
 compiles and runs while quietly doing the wrong thing, and review is the only
 step in this list positioned to notice.
 
+A clean first pass is not automatically suspicious, but it only *means* anything
+if something else did the catching. The next sync came back with zero findings
+because the title-drift bug had already been found by reading upstream's diff for
+the touched files and fixed before the review ran. Treat `ocr` as the net, not
+the detector: if you reach it without having read what upstream changed in the
+files the fork owns, a clean pass is telling you about your reading, not your
+code.
+
+### Confirm the rebase dropped nothing
+
+Conflict resolution can silently lose a fork hunk, and neither the compiler nor
+the tests will say so. The fork's contribution to each upstream-owned file should
+be the *same size* before and after the rebase, which is one command per file:
+
+```bash
+# <old-tip>/<old-base> = the branch tip and the main it sat on, before the rebase
+for f in $(git diff --name-only main..HEAD | grep -v '^supacode/Infrastructure/Remote/'); do
+  echo -n "$f  before="; git diff <old-base>..<old-tip> -- "$f" | grep -c '^+[^+]'
+  echo -n "   after=";   git diff main..HEAD      -- "$f" | grep -c '^+[^+]'
+done
+```
+
+Every count should match. A drop means a hunk was lost in a conflict; an increase
+should be one you can name (an intentional tweak, e.g. adding `.appFont(.body)`
+to a new label to match its siblings). Grab the old tip's SHA from the reflog
+(`git reflog show <branch>`) before you start, or read it off `ORIG_HEAD`.
+
 ## Step 6: commit
 
 Commit the port as its own commit, separate from the rebase. Explain *why* each
@@ -270,16 +321,66 @@ implying a green suite means a working remote interface.
 
 ## Step 7 (only when asked): local DMG
 
+Only after steps 5 and 6 are green. This is a **Release archive**, a full
+from-scratch optimized build of both architectures — it takes far longer than
+`make build-app` and shares nothing with it, so a DMG cannot rescue a port that
+does not compile.
+
 ```bash
 make build-local-dmg
 ```
 
-Writes `build/Supacode.dmg`, ad-hoc signed and **not** notarized. Tell the user
-it needs right-click → Open on first launch, or:
+Writes `build/Supacode.dmg` (~38 MB) plus `build/supacode-local.xcarchive`.
+
+### Don't trust the tail of the log
+
+The archive ends in a wall of warnings that are all benign and all pre-existing:
+`no 'async' operations occur within 'await' expression`, `ld: ignoring duplicate
+libraries: '-lc++'`, and a `dSYM` pass that "could not find symbol
+`_ImFontConfig_ImFontConfig` / `_ImGuiStyle_ImGuiStyle`" in `libghostty.a` for
+both slices. None of these mean the DMG is broken; they scroll past on every
+run. Judge the build on the exit code and on `Archive Succeeded` followed by
+`build-local-dmg: wrote …`, not on the absence of warnings.
+
+### Verify the artifact before handing it over
+
+The `make` target can print `wrote …` for a DMG that is missing a slice or was
+never actually signed, and the user only finds out at launch. Four cheap checks:
+
+```bash
+# Version/build actually archived — confirms you shipped the tree you just built
+/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" \
+  build/supacode-local.xcarchive/Products/Applications/supacode.app/Contents/Info.plist
+
+# Expect: flags=0x2(adhoc), Signature=adhoc, TeamIdentifier=not set
+codesign -dv build/supacode-local.xcarchive/Products/Applications/supacode.app 2>&1 \
+  | grep -E 'Signature|Identifier|flags'
+
+# Expect both slices: x86_64 arm64
+lipo -archs build/supacode-local.xcarchive/Products/Applications/supacode.app/Contents/MacOS/supacode
+
+# Mounts, holds supacode.app and the /Applications symlink, unmounts cleanly
+MP=$(hdiutil attach build/Supacode.dmg -nobrowse -readonly | grep -o '/Volumes/.*' | head -1)
+ls -la "$MP" && hdiutil detach "$MP" -quiet
+```
+
+Quote `$MP`: the volume mounts as `/Volumes/Supacode 1` when a previous copy is
+still attached, and an unquoted path silently splits on the space.
+
+### Tell the user how to open it
+
+Ad-hoc signed means **not notarized**, so Gatekeeper blocks a normal
+double-click. Drag to Applications, then either right-click → Open once, or:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/supacode.app
 ```
+
+Say this every time. It is not obvious, and the failure looks like a corrupt
+download ("supacode is damaged and can't be opened") rather than a policy
+refusal. Also warn that this build **replaces** any App Store / released copy at
+the same path and that Sparkle may offer to "update" it back to an official
+build, which would silently drop the remote interface.
 
 ## Pitfalls
 
@@ -298,3 +399,12 @@ xattr -dr com.apple.quarantine /Applications/supacode.app
   inverted split direction or an overlay that stopped rendering.
 - Don't promise a DMG before the port compiles. Say so early instead of
   discovering it 20 minutes into a Release archive.
+- Don't read the Release archive's trailing warnings as failure — the `await`,
+  duplicate `-lc++`, and dSYM `ImGui`/`ImFontConfig` symbol warnings are
+  pre-existing noise on every run.
+- Don't hand over a DMG without saying it is ad-hoc signed and needs
+  right-click → Open (or `xattr -dr`). Gatekeeper reports the refusal as
+  "damaged", which reads like a broken build rather than a policy block.
+- Don't assume a field that still compiles still means the same thing. When
+  upstream adds a resolver next to it, the raw field became an input, not the
+  answer.
