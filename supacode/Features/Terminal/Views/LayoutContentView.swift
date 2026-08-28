@@ -764,8 +764,6 @@ private struct PaneSpanDropPreview: View {
   }
 }
 
-/// Hosts a content's renderer view, resolved from the runtime and swapped when
-/// the content hibernates or wakes.
 /// Gates a pane's content on remote ownership: while a paired device drives the
 /// pane the Mac's renderer is hidden and non-interactive behind the placeholder,
 /// which offers taking control back. Reading the `@Observable`
@@ -803,6 +801,8 @@ private struct RemoteOwnableContentView: View {
   }
 }
 
+/// Hosts a content's renderer view, resolved from the runtime and swapped when
+/// the content hibernates or wakes.
 private struct ContentHostView: NSViewRepresentable {
   let contentID: ContentID
   let runtime: ContentRuntime

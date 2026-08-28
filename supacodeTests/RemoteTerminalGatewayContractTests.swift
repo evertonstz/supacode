@@ -309,6 +309,49 @@ struct RemoteTerminalGatewayContractTests {
     #expect(layout.allContentIDs.contains(contentID))
   }
 
+  /// The wire title must be the one the strip shows, not the layout's own.
+  ///
+  /// Upstream (#826) moved the live reported title off the layout onto the
+  /// content's observable chrome, committing it back to the layout only at
+  /// teardown. `tab.title` therefore became the tab's creation-time name, so an
+  /// adapter still reading it compiles cleanly and silently ships stale titles
+  /// to the phone — and, because the delegate's broadcast is driven by
+  /// observation tracking, never re-broadcasts when an agent renames its tab.
+  ///
+  /// The fake gateway could not catch this: it returns canned summaries, so it
+  /// pins the delegate's use of a title, never the adapter's resolution of one.
+  /// `TabItem` and `TerminalTabChrome` are runtime-free, so the real resolution
+  /// the adapter calls is asserted directly.
+  @Test func wireTitlesPreferTheContentsReportedTitleOverTheLayoutName() {
+    let chrome = TerminalTabChrome()
+    let contentID = ContentID(rawValue: UUID())
+    let tab = TabItem(
+      id: TabID(rawValue: contentID.rawValue),
+      title: "zsh",
+      content: ContentSnapshot(
+        id: contentID,
+        state: .terminal(TerminalContentState(workingDirectory: nil))
+      )
+    )
+
+    // Nothing reported yet: the layout's creation-time name stands.
+    #expect(TabTitle.resolved(for: tab, chrome: chrome) == "zsh")
+
+    // An agent renames its tab: the wire must follow the report, not the layout.
+    chrome.reportedTitle = "claude — refactor"
+    #expect(TabTitle.resolved(for: tab, chrome: chrome) == "claude — refactor")
+
+    // A user override still wins over the live report.
+    var renamed = tab
+    renamed.customTitle = "Notes"
+    #expect(TabTitle.resolved(for: renamed, chrome: chrome) == "Notes")
+
+    // A locked tab owns its title; a shell report must not overwrite it.
+    var locked = tab
+    locked.isLocked = true
+    #expect(TabTitle.resolved(for: locked, chrome: chrome) == "zsh")
+  }
+
   /// `hasLiveTerminal` gates worktree selection and runtime lookup. Reporting a
   /// cold worktree as live would make the delegate act on a worktree with no
   /// surfaces.

@@ -32,11 +32,16 @@ extension WorktreeTerminalManager: RemoteTerminalGateway {
     guard let layout = layoutState(for: worktreeID)?.layout else { return .empty }
     // One content per tab since #786, so a Supacode tab maps 1:1 onto a muxy
     // tab; splits are panes and flatten into the same list in pane order.
+    // Titles resolve through `TabTitle`, not `tab.title`: since upstream moved
+    // the live reported title onto the content's observable chrome, the layout
+    // only carries the creation-time name until a teardown commits the report
+    // back. Reading the chrome also arms the delegate's observation tracking, so
+    // an agent renaming its tab still re-broadcasts the workspace to the phone.
     let tabs = layout.panes.flatMap { pane in
       pane.tabs.map { tab in
         RemoteTabSummary(
           surfaceID: tab.content.id.rawValue,
-          title: tab.customTitle ?? tab.title
+          title: TabTitle.resolved(for: tab, runtime: ContentRuntime.liveValue)
         )
       }
     }
@@ -54,7 +59,8 @@ extension WorktreeTerminalManager: RemoteTerminalGateway {
       .tab(containingContent: ContentID(rawValue: surfaceID))?.tab
     return RemoteTabSummary(
       surfaceID: surfaceID,
-      title: created.flatMap { $0.customTitle ?? $0.title } ?? worktree.name
+      title: created.map { TabTitle.resolved(for: $0, runtime: ContentRuntime.liveValue) }
+        ?? worktree.name
     )
   }
 
