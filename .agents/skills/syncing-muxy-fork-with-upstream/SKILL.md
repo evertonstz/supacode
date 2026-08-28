@@ -140,6 +140,15 @@ Prefer routing through existing internal entry points (`handleCommand`,
 `sendLayout`) over reaching into state the way the old code did — that's what
 made the branch fragile across refactors in the first place.
 
+**Don't let "is it live?" answer "where does it belong?"** Remote clients
+enumerate hibernated tabs, so anything that merely *addresses* a surface —
+closing it, routing a layout action, waking it — must resolve by identity
+(`isKnownSurface`, the layout's `tab(containingContent:)`) and keep working with
+no renderer present. Reserve live-view lookups (`liveSurface`) for the operations
+that truly need a view: streaming, input, theming. Collapsing the two is an easy
+port mistake that compiles cleanly and then makes close a silent no-op and the
+wake path unreachable for exactly the dormant tabs it exists to serve.
+
 **Consider refactoring, not just patching.** If the port has you writing the same
 awkward adaptation in several places, or the gateway conformance starts reaching
 through three layers to answer one question, that is upstream telling you the
@@ -178,13 +187,23 @@ make lint
 make test
 ```
 
-`RemoteTerminalGatewayContractTests` is the regression net for the port. It
-drives a fake gateway, so it runs without a Ghostty runtime and pins the
-translation that drifts: wire tabs are surfaces, a refused creation is nil rather
-than a fabricated tab, a cold worktree yields an empty area and no notifications,
-and muxy's horizontal/vertical don't invert. **If you change what a gateway
-method means, update these tests in the same commit** — they are the only thing
-standing between a subtle port bug and a shipped DMG.
+`RemoteTerminalGatewayContractTests` is the regression net for the port. It runs
+without a Ghostty runtime and pins the translation that drifts: wire tabs are
+surfaces, a refused creation is nil rather than a fabricated tab, a cold worktree
+yields an empty area and no notifications, hibernated tabs stay closeable and
+wakeable, and muxy's horizontal/vertical don't invert. **If you change what a
+gateway method means, update these tests in the same commit.**
+
+Know what the fake can and cannot prove. Asserting that a fake recorded the call
+you just made is close to circular — it pins the delegate's *intent*, not the
+lookup underneath. The hibernation bug slipped through precisely there: the fake
+didn't model dormant surfaces, so eleven green tests said nothing about a
+resolution path that silently dropped every hibernated tab. When a behavior
+depends on real model state, test the real value type too;
+`layoutResolvesSurfacesByIdentityNotByRenderer` drives an actual `PaneLayout`,
+which needs no runtime because it is a plain value. **When you fix a port bug,
+first ask why the existing tests missed it, and close that gap rather than only
+the bug.**
 
 `FileExplorerFeatureTests` has two failures that come from upstream and are
 unrelated to this fork (it never touches `FileExplorer`). Confirm any failure is
@@ -229,6 +248,13 @@ will never review your new tests — that is what `make test` is for.
 Fix what it reports, re-run the same range, repeat until zero findings. Use
 `ocr session show <id>` to confirm a clean result is real —
 `N selected = N completed + 0 failed` — rather than files having been skipped.
+
+Expect the first pass to find something. On the sync that produced this skill it
+reported one high-severity bug — a real behavioral regression that had already
+survived a green build, a green lint, eleven green tests, and a working DMG. That
+is the whole argument for the loop: this port's failure mode is code that
+compiles and runs while quietly doing the wrong thing, and review is the only
+step in this list positioned to notice.
 
 ## Step 6: commit
 
