@@ -71,17 +71,25 @@ git rev-parse HEAD          # the fork tip, for the ocr range later
 git rev-parse main          # the base for recon
 ```
 
-Then run the recon workflow. Read
-`.agents/skills/releasing-the-fork/workflows/recon.js` and pass it to the
-`workflow` tool as `script`, with:
+Then build the args, which filters out files upstream never touched:
 
-```json
-{ "base": "<pre-sync main sha>", "head": "main" }
+```bash
+.agents/skills/releasing-the-fork/scripts/recon-args.sh <pre-sync main sha> origin/main
 ```
 
-Omit the file lists to use the built-in sets; override with `ownedFiles` /
-`dependencyFiles` only when the blast radius changed. Fetch upstream first so
-`main` is current.
+It prints the args JSON on stdout and a summary on stderr. Read
+`.agents/skills/releasing-the-fork/workflows/recon.js` and pass it to the
+`workflow` tool as `script`, with that JSON as `args`.
+
+The filter is not cosmetic: an agent handed an unchanged file still runs a full
+investigation to find nothing. In the first drill `PaneLayout.swift` spent 96k
+tokens over 20 turns discovering its diff was empty. Deleting the agent beats
+making it cheaper, and it works at any model tier.
+
+If it reports `0 scans`, upstream touched none of the fork's files and recon
+has nothing to do — the workflow returns `nothing-to-scan` without spending a
+synthesis agent to summarize an empty ledger. Fetch upstream first so
+`origin/main` is current.
 
 It scans on **two axes**, which is the whole point:
 

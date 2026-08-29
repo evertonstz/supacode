@@ -60,16 +60,16 @@ const SCAN_MODEL =
 function bounded(list, limit) {
   return list.slice(0, limit).map(String);
 }
+// Presence, not length, decides. scripts/recon-args.sh pre-filters these to the
+// files upstream actually touched, and an empty result means "scan nothing" --
+// treating [] as "unset" would fall back to the defaults and scan everything,
+// which is precisely backwards.
 const owned = bounded(
-  args && Array.isArray(args.ownedFiles) && args.ownedFiles.length > 0
-    ? args.ownedFiles
-    : OWNED_FILES,
+  args && Array.isArray(args.ownedFiles) ? args.ownedFiles : OWNED_FILES,
   12,
 );
 const dependencies = bounded(
-  args && Array.isArray(args.dependencyFiles) && args.dependencyFiles.length > 0
-    ? args.dependencyFiles
-    : DEPENDENCY_FILES,
+  args && Array.isArray(args.dependencyFiles) ? args.dependencyFiles : DEPENDENCY_FILES,
   12,
 );
 // One flat bounded work list; both axes are independent and fan out together.
@@ -82,6 +82,19 @@ if (!base) {
     status: "incomplete",
     reason:
       "args.base is required: the upstream commit the fork last sat on (git merge-base or the pre-sync main sha).",
+    ledger: [],
+  };
+}
+
+if (units.length === 0) {
+  // Upstream touched none of the fork's files. Spending a synthesis agent to
+  // summarize an empty ledger would only invent reassurance.
+  return {
+    status: "nothing-to-scan",
+    base: base,
+    head: head,
+    reason:
+      "Upstream changed none of the fork's owned or dependency files in this range, so there is no port surface to review.",
     ledger: [],
   };
 }
