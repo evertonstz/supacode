@@ -37,6 +37,26 @@ const DEPENDENCY_FILES = [
 
 const base = args && typeof args.base === "string" ? args.base : null;
 const head = args && typeof args.head === "string" ? args.head : "main";
+
+// Scan agents read one diff each and answer a narrow question, so they do not
+// need the session's top model -- 13 of the 14 agents here are scans, and they
+// dominate the bill. Synthesis is left untagged (it inherits the session model)
+// because it does the cross-file reasoning: in the drill it caught a scan
+// agent's wrong conclusion by comparing four files, which is the single most
+// valuable step in the run.
+//
+// Do NOT drop this to the cheapest tier without re-running the drill. The scans
+// are not pure transcription -- one of them found the ungated-toolbar bug that
+// a green build, green lint, green tests, and a clean ocr review all missed.
+//
+// Environment-specific by nature. Override per run with args.scanModel. An
+// explicit model the registry lacks THROWS rather than falling back, so change
+// this to a provider/id that exists in your session. To centralize routing
+// instead, define ~/.pi/workflows/model-tiers.json and swap this for
+// { tier: "small" } -- but note that file also redirects the implicit `medium`
+// route every untagged agent in every workflow uses.
+const SCAN_MODEL =
+  args && typeof args.scanModel === "string" ? args.scanModel : "anthropic/claude-sonnet-4-5";
 function bounded(list, limit) {
   return list.slice(0, limit).map(String);
 }
@@ -135,6 +155,7 @@ const scans = await parallel(
       ].join("\n"),
       {
         label: "scan:" + index + ":" + unit.kind + ":" + unit.file,
+        model: SCAN_MODEL,
         schema: {
           type: "object",
           properties: {
@@ -229,6 +250,7 @@ const plan = await agent(
 return {
   base,
   head,
+  scanModel: SCAN_MODEL,
   scannedCount: units.length - failed.length,
   ownedCount: owned.length,
   dependencyCount: dependencies.length,

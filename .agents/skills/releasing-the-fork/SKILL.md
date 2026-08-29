@@ -99,7 +99,22 @@ It returns an ordered port plan plus `silentBreakCandidates` and — importantly
 `unscannedFiles`, which are missing coverage to read by hand, not clean files.
 
 **Treat the plan as a lead, not a verdict.** It is read-only advice from agents
-that saw one file each. You still own the port.
+that saw one file each. You still own the port. In the drill, one scan agent
+reached a confidently wrong conclusion and the synthesis overturned it by
+cross-referencing three other files — so verify anything you act on, and be
+especially suspicious of a lone scan's second-order claims.
+
+### Cost
+
+The 13 scans run on a cheaper model than the session's; only the synthesis
+inherits the session model, because it does the cross-file reasoning that caught
+that error. Override per run with `scanModel`.
+
+Don't push the scans to the cheapest tier without re-running the drill
+(`test/release-drill`, which has known ground truth). They are not
+transcription: one of them found the ungated-toolbar bug that a green build,
+green lint, green tests, and a clean `ocr` review all missed. Note an explicit
+model the registry lacks **throws** rather than falling back.
 
 ## Step 2: sync and port
 
