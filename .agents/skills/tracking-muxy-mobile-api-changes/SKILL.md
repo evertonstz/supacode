@@ -1,3 +1,8 @@
+---
+name: tracking-muxy-mobile-api-changes
+description: Detect and close drift between the Muxy mobile app's wire protocol and this fork's remote server, which implements it. Use when asked to check whether the muxy phone app has changed or drifted, after a muxy-app/mobile release lands, when a paired phone has a feature that hangs or does nothing against Supacode, when the RemoteServer log shows "Failed to decode message", or when deciding whether to implement a new muxy RPC method such as the files* family.
+---
+
 # Tracking muxy mobile API changes
 
 This fork's remote layer is a **server implementation of someone else's client

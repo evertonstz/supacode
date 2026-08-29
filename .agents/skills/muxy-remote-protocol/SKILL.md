@@ -1,3 +1,8 @@
+---
+name: muxy-remote-protocol
+description: The Muxy remote WebSocket protocol spec, vendored into this repo, covering the request/response/event envelope, every RPC method and result shape, server-pushed events, pairing, and error codes. Use when reading, changing, or debugging anything under supacode/Infrastructure/Remote/, when you need a method's exact params or result discriminator, or when a remote request behaves unexpectedly. Includes a 7-day-gated refresh script that re-vendors the docs when muxy changes them.
+---
+
 # Muxy remote protocol reference
 
 A vendored copy of muxy's own wire spec, plus a quick reference for the parts
