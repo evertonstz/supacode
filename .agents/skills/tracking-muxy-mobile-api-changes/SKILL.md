@@ -76,9 +76,10 @@ The script unions them, and it matters in both directions: `setClientTheme`
 exists only in the native client, the whole `files*` family only in the RN one.
 Checking one repo path would have missed real drift each way.
 
-`MethodMap` is the best artifact in either repo — it types every method's params
-*and* result discriminator together, so it answers "what shape does the phone
-expect back?" without reading call sites.
+`MethodMap` is the best artifact in the *mobile* repo — it types every method's
+params and result discriminator together. But muxy's own
+`docs/remote-server/methods.md` outranks it: use `MethodMap` to learn what the
+phone actually sends, and the docs to learn what the shape should be.
 
 ### Release cadence
 
@@ -96,9 +97,20 @@ for t in ios-v2.5.1 ios-v2.5.0 ios-v2.4.0; do
 done
 ```
 
-## Step 2: study the local implementation
+## Step 2: read the spec, then the local implementation
 
-Read in this order — each answers a different question:
+**muxy documents this protocol properly** — start there, not in source:
+[`docs/remote-server/`](https://github.com/muxy-app/muxy/tree/main/docs/remote-server)
+(`overview`, `protocol`, `methods`, `events`, `data-objects`, `pairing`,
+`setup`). `methods.md` is authoritative for every method's params and result
+shape, and `setup.md` carries the error-code table. It is more current than the
+RN client's `MethodMap` and covers methods no client sends yet.
+
+What the docs do **not** cover, as of 2026-08: any notion of protocol version,
+capability discovery, or what a server should do with a method it doesn't
+implement. Those are genuinely absent, not just undocumented.
+
+Then read the local implementation in this order — each answers a different question:
 
 1. `Protocol/MuxyProtocol.swift` — the vocabulary: `MuxyMethod`, `MuxyParams`,
    `MuxyResult`, `MuxyEventKind`, and their hand-written tagged-union codecs.
@@ -176,7 +188,9 @@ that decode errors actually stopped.
 Supacode implements 45 methods; the two clients between them send 48.
 
 **Known gap — the `files*` family (8 methods), unimplemented.** Landed in mobile
-`ios-v2.5.0` (2026-08-02) in the RN client only:
+`ios-v2.5.0` (2026-08-02) in the RN client only, and fully specified in muxy's
+`docs/remote-server/methods.md` — so this is Supacode being behind, not an
+undocumented client-side experiment:
 
 ```
 filesList  filesRead  filesWrite  filesStat  filesMkdir  filesMove  filesRename  filesDelete
@@ -184,7 +198,10 @@ filesList  filesRead  filesWrite  filesStat  filesMkdir  filesMove  filesRename 
 ```
 
 This is a file-browser/editor feature on the phone. Supacode has a
-`FileExplorerFeature` that could plausibly back the read-only half.
+`FileExplorerFeature` that could plausibly back the read-only half. Note muxy
+already faced the same boundary question and answered it: its error table maps
+`403` to "a file path outside the worktree root", so worktree-rooted path
+validation is the documented contract to copy.
 
 **Treat the write half as a security decision, not a porting task.**
 `filesWrite`, `filesDelete`, `filesMove`, `filesRename` would give any paired
