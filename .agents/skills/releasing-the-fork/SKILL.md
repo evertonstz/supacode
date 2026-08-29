@@ -76,14 +76,25 @@ Then run the recon workflow. Read
 `workflow` tool as `script`, with:
 
 ```json
-{ "base": "<pre-sync main sha>", "head": "main", "files": [] }
+{ "base": "<pre-sync main sha>", "head": "main" }
 ```
 
-(`files: []` uses the built-in fork-owned set; override only when the blast
-radius changed.) Fetch upstream first so `main` is current.
+Omit the file lists to use the built-in sets; override with `ownedFiles` /
+`dependencyFiles` only when the blast radius changed. Fetch upstream first so
+`main` is current.
 
-It fans one agent per fork-owned file over `git diff base..head`, hunting the
-failure mode that matters here: a field that still compiles but changed meaning.
+It scans on **two axes**, which is the whole point:
+
+- **owned** — upstream files the fork also edits. Conflict and re-application
+  risk. These show up in the rebase.
+- **dependency** — upstream files the fork only *reads*. These never conflict
+  and never appear in the port's compiler errors, so a meaning change here lands
+  completely silently.
+
+The second axis exists because the title regression originated in
+`TabChrome.swift`, a file the fork has never modified. A "files I own" scan
+cannot reach it by construction, so it would have been missed twice.
+
 It returns an ordered port plan plus `silentBreakCandidates` and — importantly —
 `unscannedFiles`, which are missing coverage to read by hand, not clean files.
 
@@ -157,6 +168,8 @@ DMG is installable; it is not proof the remote interface works.
 
 - Don't drive to a DMG on a blocked preflight. The gate is the feature.
 - Don't run recon after the rebase — its `base` is gone. Capture the shas first.
+- Don't trim `DEPENDENCY_FILES` because "the fork doesn't touch those." That is
+  precisely why they're listed.
 - Don't let the recon plan replace reading the diff yourself on anything it
   flags `high`.
 - Don't parallelize steps 2–5. One writer, one tree.

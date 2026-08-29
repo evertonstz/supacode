@@ -5,34 +5,64 @@ export const meta = {
   phases: [{ title: "Scan" }, { title: "Synthesize" }],
 };
 
-// The files upstream owns that the fork also modifies. Everything under
-// supacode/Infrastructure/Remote/ is additive and never conflicts, so it is
-// deliberately absent. Override via args.files when the blast radius changes.
-const DEFAULT_FILES = [
+// Two axes, because scanning only what the fork edits has a structural blind
+// spot. The title regression that motivated this workflow originated in
+// TabChrome.swift -- a file the fork has never modified and never will. A
+// "files I own" scan cannot reach it by construction.
+//
+// OWNED: upstream files the fork also edits. Conflict and re-application risk.
+// Everything under supacode/Infrastructure/Remote/ is additive and never
+// conflicts, so it is deliberately absent here.
+const OWNED_FILES = [
   "supacode/App/supacodeApp.swift",
   "supacode/Features/Terminal/BusinessLogic/WorktreeTerminalManager.swift",
-  "supacode/Features/Terminal/BusinessLogic/WorktreeContentHost.swift",
   "supacode/Features/Terminal/Views/LayoutContentView.swift",
-  "supacode/Features/Terminal/Reducer/LayoutFeature.swift",
   "supacode/Infrastructure/Ghostty/GhosttySurfaceView.swift",
   "supacode/Infrastructure/Ghostty/GhosttyRuntime.swift",
   "supacode/Features/Settings/Views/SettingsView.swift",
   "SupacodeSettingsFeature/Views/SettingsSection.swift",
 ];
 
+// DEPENDENCY: upstream files the fork only READS. It never edits these, so they
+// never conflict and never appear in a rebase -- which is exactly why a meaning
+// change here lands silently. This is where the expensive bugs come from.
+const DEPENDENCY_FILES = [
+  "supacode/Features/Terminal/Content/TabChrome.swift",
+  "supacode/Features/Terminal/Content/TabContent.swift",
+  "supacode/Features/Terminal/Models/PaneLayout.swift",
+  "supacode/Features/Terminal/Models/SplitTree.swift",
+  "supacode/Features/Terminal/BusinessLogic/WorktreeContentHost.swift",
+  "supacode/Features/Terminal/Reducer/LayoutFeature.swift",
+];
+
 const base = args && typeof args.base === "string" ? args.base : null;
 const head = args && typeof args.head === "string" ? args.head : "main";
-const requested =
-  args && Array.isArray(args.files) && args.files.length > 0 ? args.files : DEFAULT_FILES;
-// Bound the fan-out; this is a review aid, not an exhaustive audit.
-const files = requested.slice(0, 16).map(String);
+function bounded(list, limit) {
+  return list.slice(0, limit).map(String);
+}
+const owned = bounded(
+  args && Array.isArray(args.ownedFiles) && args.ownedFiles.length > 0
+    ? args.ownedFiles
+    : OWNED_FILES,
+  12,
+);
+const dependencies = bounded(
+  args && Array.isArray(args.dependencyFiles) && args.dependencyFiles.length > 0
+    ? args.dependencyFiles
+    : DEPENDENCY_FILES,
+  12,
+);
+// One flat bounded work list; both axes are independent and fan out together.
+const units = owned
+  .map((file) => ({ file: file, kind: "owned" }))
+  .concat(dependencies.map((file) => ({ file: file, kind: "dependency" })));
 
 if (!base) {
   return {
     status: "incomplete",
     reason:
       "args.base is required: the upstream commit the fork last sat on (git merge-base or the pre-sync main sha).",
-    files: [],
+    ledger: [],
   };
 }
 
@@ -60,31 +90,56 @@ const SHARED = [
   "  - an entry point deleted and replaced by a differently-shaped one",
 ].join("\n");
 
+const OWNED_STEPS = [
+  "The fork EDITS this file, so its additions must survive upstream's changes.",
+  "",
+  "Steps:",
+  "  1. `git diff BASE..HEAD_REF -- FILE` for upstream's changes.",
+  "  2. `git diff HEAD_REF..HEAD -- FILE` for what the fork adds here.",
+  "  3. Decide whether upstream's changes break, duplicate, or silently neutralize",
+  "     the fork's additions.",
+].join("\n");
+
+const DEPENDENCY_STEPS = [
+  "The fork NEVER edits this file -- it only reads the types defined here from",
+  "supacode/Infrastructure/Remote/. So this file will never conflict during a",
+  "rebase and will never show up in the port's compiler errors. That is exactly",
+  "why a change here is dangerous: it lands completely silently.",
+  "",
+  "Steps:",
+  "  1. `git diff BASE..HEAD_REF -- FILE` for upstream's changes.",
+  "  2. `grep -rn '<changed type or member>' supacode/Infrastructure/Remote/` to",
+  "     see whether the remote layer actually reads what changed.",
+  "  3. Decide whether a value the remote layer reads still MEANS the same thing.",
+  "     A field that kept its name and type but changed meaning is the finding.",
+].join("\n");
+
 phase("Scan");
 const scans = await parallel(
-  files.map((file, index) => () =>
+  units.map((unit, index) => () =>
     agent(
       [
         SHARED,
         "",
-        "Your single file: " + file,
+        "Your single file: " + unit.file,
+        "Relationship: the fork " + (unit.kind === "owned" ? "EDITS" : "only READS") + " it.",
         "",
-        "Steps:",
-        "  1. `git diff " + base + ".." + head + " -- " + file + "` for upstream's changes.",
-        "  2. `git diff " + head + "..HEAD -- " + file + "` for what the fork adds here.",
-        "  3. Decide whether upstream's changes alter the meaning of anything the",
-        "     fork's additions depend on.",
+        (unit.kind === "owned" ? OWNED_STEPS : DEPENDENCY_STEPS)
+          .split("BASE").join(base)
+          .split("HEAD_REF").join(head)
+          .split("FILE").join(unit.file),
         "",
         "Report only what is true for THIS file. If upstream did not touch it, or",
         "touched it harmlessly, say so plainly -- a clean file is a useful result,",
         "and inventing a risk is worse than reporting none.",
       ].join("\n"),
       {
-        label: "scan:" + index + ":" + file,
+        label: "scan:" + index + ":" + unit.kind + ":" + unit.file,
         schema: {
           type: "object",
           properties: {
             file: { type: "string" },
+            kind: { type: "string", enum: ["owned", "dependency"] },
             upstreamChanged: { type: "boolean" },
             risk: { type: "string", enum: ["none", "low", "high"] },
             findings: {
@@ -101,22 +156,24 @@ const scans = await parallel(
               },
             },
           },
-          required: ["file", "upstreamChanged", "risk", "findings"],
+          required: ["file", "kind", "upstreamChanged", "risk", "findings"],
         },
       },
     ),
   ),
 );
 
-// Every requested file keeps its identity, including the ones that failed.
-const ledger = files.map((file, index) => ({
-  file,
+// Every requested unit keeps its identity, including the ones that failed.
+const ledger = units.map((unit, index) => ({
+  file: unit.file,
+  kind: unit.kind,
   status: scans[index] === null ? "failed" : "scanned",
   result: scans[index],
 }));
 const failed = ledger.filter((e) => e.status === "failed").map((e) => e.file);
 log(
-  "Scanned " + (files.length - failed.length) + "/" + files.length + " files" +
+  "Scanned " + (units.length - failed.length) + "/" + units.length + " files (" +
+    owned.length + " owned, " + dependencies.length + " dependency)" +
     (failed.length > 0 ? "; no coverage for: " + failed.join(", ") : ""),
 );
 
@@ -132,6 +189,14 @@ const plan = await agent(
     "cleanly while changing behavior at the top -- that class of bug survives",
     "a green build, a green lint, and a green test suite, so it is the only",
     "thing this recon exists to catch.",
+    "",
+    "Weight kind='dependency' findings heavily. Those files never conflict and",
+    "never appear in the port's compiler errors, so nothing downstream will",
+    "catch them if you do not flag them here.",
+    "",
+    "Cross-reference the two axes: a dependency file whose meaning changed is",
+    "only a real problem if some owned file or the remote layer reads it. Say",
+    "which reader is affected, or say the change looks unused.",
     "",
     JSON.stringify(ledger),
   ].join("\n"),
@@ -161,4 +226,13 @@ const plan = await agent(
   },
 );
 
-return { base, head, scannedCount: files.length - failed.length, failed, ledger, plan };
+return {
+  base,
+  head,
+  scannedCount: units.length - failed.length,
+  ownedCount: owned.length,
+  dependencyCount: dependencies.length,
+  failed,
+  ledger,
+  plan,
+};
