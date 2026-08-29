@@ -3,6 +3,8 @@
 #
 #   ./muxy-drift.sh [mobile-ref]      # default: HEAD (latest main)
 #   ./muxy-drift.sh ios-v2.5.1        # a specific release tag
+#   ./muxy-drift.sh --methods-only [ref]   # just the missing method names, one per
+#                                          # line, for scripts that need to gate on it
 #
 # The union of BOTH clients is what matters: the React Native app
 # (src/transport/protocol.ts, typed `MethodMap`) and the newer native app
@@ -13,6 +15,8 @@
 # Exit code is 1 when the phone can send something Supacode cannot answer.
 set -uo pipefail
 
+METHODS_ONLY=0
+if [ "${1:-}" = "--methods-only" ]; then METHODS_ONLY=1; shift; fi
 REF="${1:-HEAD}"
 REPO="${SUPACODE_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)}"
 PROTO="$REPO/supacode/Infrastructure/Remote/Protocol/MuxyProtocol.swift"
@@ -54,6 +58,11 @@ static_lets() { sed -n "/$1/,/^}/p" "$WORK/Methods.swift" | sed -n 's/.*static l
   grep -oE "event === *'[a-zA-Z]+'|case '[a-zA-Z]+':" "$WORK/protocol.ts" 2>/dev/null \
     | sed "s/.*'\(.*\)'.*/\1/"
 } | sort -u > "$WORK/mobile-events.txt"
+
+if [ "$METHODS_ONLY" = 1 ]; then
+  comm -23 "$WORK/mobile-methods.txt" "$WORK/supa-methods.txt"
+  exit 0
+fi
 
 drift=0
 report() { # <title> <mobile-file> <supacode-file> <fatal?>

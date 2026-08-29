@@ -1,0 +1,27 @@
+{
+  "_comment": "Triage decisions for muxy methods the phone can send but this fork does not implement. Anything the drift check reports that is NOT listed here stops the release gate, because an untriaged gap means nobody has decided yet. Add an entry only after a real decision; 'pending' still blocks the DMG step but records that the question is known.",
+  "decisions": [
+    {
+      "methods": [
+        "filesList",
+        "filesRead",
+        "filesStat"
+      ],
+      "disposition": "deferred",
+      "decidedAt": "2026-08-29",
+      "reason": "Read-only half of muxy's file browser. Supacode has FileExplorerFeature that could back it, and muxy documents worktree-rooted path validation (403) as the contract. Not blocking a release; implement when someone wants the phone file browser."
+    },
+    {
+      "methods": [
+        "filesWrite",
+        "filesDelete",
+        "filesMove",
+        "filesRename",
+        "filesMkdir"
+      ],
+      "disposition": "pending-user-decision",
+      "decidedAt": null,
+      "reason": "Write half. Grants a paired device arbitrary filesystem mutation over the LAN, bounded only by path validation we would have to write. This is a trust-boundary decision for the repo owner, not a porting task. Blocks nothing today because the methods are simply absent, but must not be implemented without an explicit decision."
+    }
+  ]
+}
