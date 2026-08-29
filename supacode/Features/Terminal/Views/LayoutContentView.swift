@@ -374,7 +374,7 @@ struct PaneStripView: View {
         dragModel: dragModel
       )
       if let contentID = pane.selectedTab?.content.id {
-        PaneContentToolbarView(contentID: contentID, runtime: runtime, epoch: store.renderEpoch)
+        RemoteOwnableToolbarView(contentID: contentID, runtime: runtime, epoch: store.renderEpoch)
       }
       Group {
         if let contentID = pane.selectedTab?.content.id {
@@ -426,6 +426,36 @@ struct PaneStripView: View {
 /// a terminal find bar or a browser URL bar renders here without the layout
 /// knowing which. Reads register on the content's observable toolbar, so the
 /// bar appears and disappears without invalidating siblings.
+/// The ownership gate for a content's docked toolbar.
+///
+/// The toolbar is a sibling *above* the gated content, not inside it, so
+/// `RemoteOwnableContentView` does not cover it. Upstream's terminal find bar
+/// docks here and holds a direct `weak var surfaceView`, which means an
+/// ungated toolbar leaves a fully interactive Mac-side control reaching the
+/// exact surface the gate exists to make untouchable while a phone drives it.
+///
+/// Reading `PaneOwnershipStore` in this leaf, rather than in the enclosing
+/// pane body, keeps an ownership flip from invalidating the tab strip.
+private struct RemoteOwnableToolbarView: View {
+  let contentID: ContentID
+  let runtime: ContentRuntime
+  let epoch: UInt64
+
+  private var isRemotelyOwned: Bool {
+    if case .remote = PaneOwnershipStore.shared.owner(for: contentID.rawValue) { return true }
+    return false
+  }
+
+  var body: some View {
+    // Removed rather than hidden: a docked bar holding layout height behind the
+    // remote placeholder would be dead chrome. The surface cannot be resized by
+    // the reflow because `updateSurfaceSize` no-ops while remote-owned.
+    if !isRemotelyOwned {
+      PaneContentToolbarView(contentID: contentID, runtime: runtime, epoch: epoch)
+    }
+  }
+}
+
 private struct PaneContentToolbarView: View {
   let contentID: ContentID
   let runtime: ContentRuntime
